@@ -26,7 +26,7 @@ Drift Guardian is a production-grade security engine designed to detect, analyze
 
 ### Installation
 ```bash
-git clone https://github.com/[your-username]/drift-guardian.git
+git clone https://github.com/Akshay07101999/Kubernetes-drift-guardian.git
 cd drift-guardian/detection
 pip install -r requirements.txt
 ```
