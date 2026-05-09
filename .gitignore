@@ -1,0 +1,26 @@
+# Local Environment
+venv/
+.env
+__pycache__/
+*.pyc
+
+# Drift Guardian State (Secrets & Cache)
+remediation_memory.json
+audit_results.json
+latest_fix.yaml
+hardened_manifests/
+*.log
+*.txt
+!README.md
+!requirements.txt
+
+# Temporary Test Files
+temp_fix_*.yaml
+sb-*-final-*.yaml
+complex_test_report.json
+test_*.json
+
+# Credentials/API Keys
+.gemini/
+.openai/
+NVIDIA_API_KEY
