@@ -201,7 +201,7 @@ class SandboxManager:
     #   min_level_reason - why levels below min_level always fail
     IMAGE_KNOWLEDGE_BASE = {
         "nginx": {
-            "writable_paths": ["/var/cache/nginx", "/var/run", "/var/log/nginx", "/tmp"],
+            "writable_paths": ["/var/cache/nginx", "/var/run", "/run", "/var/log/nginx", "/tmp"],
             "min_level": 4,   # Level 4 = NET_BIND_SERVICE (port 80 requires it as non-root)
             "min_level_reason": "Nginx binds port 80; requires NET_BIND_SERVICE as UID 1000",
         },
@@ -462,17 +462,20 @@ class SandboxManager:
         # Define exhaustive permission ladders for all 5 UCs
         self.PERMISSION_LADDERS = {
             "UC-01": [ # Privileged Mode (Refactored to Atomic Levels)
-                {"name": "Level 0: Ultra-Secure Baseline", "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "automountServiceAccountToken": False, "drop_caps": ["ALL"], "add_caps": [], "readOnlyRootFilesystem": True, "hostPID": False, "hostNetwork": False, "hostIPC": False},
-                {"name": "Level 1: Writable rootfs (Atomic)",           "privileged": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": [], "readOnlyRootFilesystem": False, "hostPID": False, "hostNetwork": False, "hostIPC": False},
-                {"name": "Level 2: Basic file ops (CHOWN, FOWNER)",       "privileged": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["CHOWN", "FOWNER"], "readOnlyRootFilesystem": False},
-                {"name": "Level 3: Permission bypass (DAC_OVERRIDE)",      "privileged": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["DAC_OVERRIDE"], "readOnlyRootFilesystem": False},
-                {"name": "Level 4: Networking (NET_BIND_SERVICE)",         "privileged": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["NET_BIND_SERVICE"], "readOnlyRootFilesystem": False},
-                {"name": "Level 5: Raw networking (NET_RAW)",              "privileged": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["NET_RAW"], "readOnlyRootFilesystem": False},
-                {"name": "Level 6: Advanced networking (NET_ADMIN)",        "privileged": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["NET_ADMIN"], "readOnlyRootFilesystem": False},
-                {"name": "Level 7: Identity changes (SETUID, SETGID)",     "privileged": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["SETUID", "SETGID"], "readOnlyRootFilesystem": False},
-                {"name": "Level 8: Debugging (SYS_PTRACE)",               "privileged": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["SYS_PTRACE"], "readOnlyRootFilesystem": False},
-                {"name": "Level 9: Kernel control (SYS_ADMIN)",            "privileged": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["SYS_ADMIN"], "readOnlyRootFilesystem": False},
-                {"name": "Level 10: Image Default User (Dynamic)",         "privileged": False, "runAsNonRoot": True, "runAsUser": None, "drop_caps": ["ALL"], "add_caps": ["DAC_OVERRIDE"], "readOnlyRootFilesystem": False},
+                # CIS 5.2.5: allowPrivilegeEscalation MUST be explicitly False on every non-privileged level.
+                {"name": "Level 0: Ultra-Secure Baseline",                "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "automountServiceAccountToken": False, "drop_caps": ["ALL"], "add_caps": [], "readOnlyRootFilesystem": True, "hostPID": False, "hostNetwork": False, "hostIPC": False},
+                {"name": "Level 1: Writable rootfs (Atomic)",             "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": [], "readOnlyRootFilesystem": False, "hostPID": False, "hostNetwork": False, "hostIPC": False},
+                {"name": "Level 2: Basic file ops (CHOWN, FOWNER)",        "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["CHOWN", "FOWNER"], "readOnlyRootFilesystem": False},
+                {"name": "Level 3: Permission bypass (DAC_OVERRIDE)",      "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["DAC_OVERRIDE"], "readOnlyRootFilesystem": False},
+                {"name": "Level 4: Networking (NET_BIND_SERVICE)",         "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["NET_BIND_SERVICE"], "readOnlyRootFilesystem": False},
+                {"name": "Level 5: Raw networking (NET_RAW)",              "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["NET_RAW"], "readOnlyRootFilesystem": False},
+                {"name": "Level 6: Advanced networking (NET_ADMIN)",       "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["NET_ADMIN"], "readOnlyRootFilesystem": False},
+                {"name": "Level 7: Identity changes (SETUID, SETGID)",     "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["SETUID", "SETGID"], "readOnlyRootFilesystem": False},
+                {"name": "Level 8: Debugging (SYS_PTRACE)",               "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["SYS_PTRACE"], "readOnlyRootFilesystem": False},
+                {"name": "Level 9: Kernel control (SYS_ADMIN)",            "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["SYS_ADMIN"], "readOnlyRootFilesystem": False},
+                # Level 10: Native UID only — NO extra caps. If the image needs DAC_OVERRIDE too,
+                # the AI surgical escalation will add it explicitly (Issue 3 fix).
+                {"name": "Level 10: Image Default User (Dynamic)",         "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": None, "drop_caps": ["ALL"], "add_caps": [], "readOnlyRootFilesystem": False},
                 {"name": "Level 11: Root user (Atomic)",                   "privileged": False, "allowPrivilegeEscalation": False, "runAsUser": 0, "drop_caps": ["ALL"], "readOnlyRootFilesystem": False},
                 {"name": "Level 12: PRIVILEGED MODE (CIS 5.2.1 VIOLATION)", "privileged": True, "allowPrivilegeEscalation": True, "runAsUser": 0, "readOnlyRootFilesystem": False},
             ],
@@ -520,13 +523,13 @@ class SandboxManager:
             "UC-05": [ # Root Container
                 # PHASE 1: Atomic Levels (Non-cumulative)
                 # Each level now only adds the SPECIFIC capability it tests.
-                {"name": "Level 0: strict baseline", "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "automountServiceAccountToken": False, "readOnlyRootFilesystem": True},
-                {"name": "Level 1: controlled writable paths", "runAsUser": 1000, "runAsNonRoot": True, "readOnlyRootFilesystem": True, "tmpfs_mounts": ["/tmp", "/var/cache", "/var/run", "/var/log"]},
-                {"name": "Level 2: port binding (Atomic)", "runAsUser": 1000, "runAsNonRoot": True, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"], "add_caps": ["NET_BIND_SERVICE"]},
-                {"name": "Level 3: group-based file access", "runAsUser": 1000, "runAsNonRoot": True, "fsGroup": 2000, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
-                {"name": "Level 4: extended group access", "runAsUser": 1000, "runAsNonRoot": True, "supplementalGroups": [33, 101, 999], "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
-                {"name": "Level 5: nginx native UID (101)", "runAsUser": 101, "runAsNonRoot": True, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
-                {"name": "Level 6: nobody fallback (65534)", "runAsUser": 65534, "runAsNonRoot": True, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
+                {"name": "Level 0: strict baseline",           "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "automountServiceAccountToken": False, "readOnlyRootFilesystem": True},
+                {"name": "Level 1: controlled writable paths",  "runAsUser": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "tmpfs_mounts": ["/tmp", "/var/cache", "/var/run", "/var/log"]},
+                {"name": "Level 2: port binding (Atomic)",      "runAsUser": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"], "add_caps": ["NET_BIND_SERVICE"]},
+                {"name": "Level 3: group-based file access",    "runAsUser": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "fsGroup": 2000, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
+                {"name": "Level 4: extended group access",      "runAsUser": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "supplementalGroups": [33, 101, 999], "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
+                {"name": "Level 5: nginx native UID (101)",     "runAsUser": 101,  "runAsNonRoot": True, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
+                {"name": "Level 6: nobody fallback (65534)",    "runAsUser": 65534,"runAsNonRoot": True, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
                 # Levels 7-9: root user with atomic capability sets
                 {"name": "Level 7: root minimal (Atomic)", "runAsUser": 0, "allowPrivilegeEscalation": False, "drop_caps": ["ALL"], "add_caps": ["NET_BIND_SERVICE"], "readOnlyRootFilesystem": False},
                 {"name": "Level 8: root with file caps (Atomic)", "runAsUser": 0, "allowPrivilegeEscalation": False, "drop_caps": ["ALL"], "add_caps": ["CHOWN", "FOWNER"], "readOnlyRootFilesystem": False},
@@ -1050,6 +1053,20 @@ class SandboxManager:
                     self.cleanup_sandbox(sandbox_pod_name)
                     return SandboxResult(False, current_level, None, trial_log, attempts, reason, current_config, details)
 
+                # UC-08 SCOPE GUARD: If the failure is NOT resource-related, abort UC-08 immediately.
+                # CrashLoopBackOff/PermissionDenied/ConfigMissing are security or config issues —
+                # escalating resource limits will never fix them. Stop wasting time on this ladder.
+                if uc_id == "UC-08":
+                    oos_patterns = self.FAILURE_TO_TARGET_LEVEL.get("UC-08-OUT-OF-SCOPE", set())
+                    reason_upper = reason.upper().replace(" ", "").replace("-", "")
+                    if any(p.upper().replace("-", "").replace(" ", "") in reason_upper for p in oos_patterns):
+                        print(f"    [UC-08-OOS] Failure '{reason}' is OUT OF SCOPE for resource remediation. "
+                              f"This pod needs a security fix (UC-01/UC-05), not more CPU/memory. Aborting UC-08.")
+                        self.cleanup_sandbox(sandbox_pod_name)
+                        return SandboxResult(False, current_level, None, trial_log, attempts,
+                                             f"OUT_OF_SCOPE: {reason} — requires security fix, not resource escalation",
+                                             current_config, details)
+
                 self.cleanup_sandbox(sandbox_pod_name)
 
                 # ── NEGATIVE MEMORY: Record known-bad cap combinations ────────
@@ -1116,7 +1133,7 @@ class SandboxManager:
                 is_rofs = any(x in logs.lower() for x in ["read-only", "erofs", "cannot create directory", "read only file system", "permission denied", "eacces", "operation not permitted"])
                 if is_rofs and llm_arch_attempts < 2:
                     print(f"    [AI-FIX] Attempting architectural fix (ROFS/EACCES) at Level {current_level}...")
-                    patch = self._get_ai_patch(uc_id, current_config, reason, details, logs=logs, active_patches=active_patches)
+                    patch = self._get_ai_patch(uc_id, current_config, reason, details, pod_context=pod_context, logs=logs, active_patches=active_patches)
                     if patch:
                         # REPLACEMENT Logic for session_patches: 
                         # if suggesting same type/target, replace it to avoid graveyard.
@@ -1131,7 +1148,10 @@ class SandboxManager:
                         continue 
 
                 # STAGE 2: Surgical Escalation
-                if current_level < total_levels - 1:
+                # NOTE: Skipped for UC-08 — resource-limit levels only change cpu/memory.
+                # Suggesting runAsUser/capabilities on a resource ladder is incorrect and
+                # was causing the AI to inject irrelevant security patches during UC-08 scans.
+                if uc_id != "UC-08" and current_level < total_levels - 1:
                     if current_level not in surgical_attempted_at:
                         print(f"    [AI-SURGICAL] Refining Level {current_level} -> {current_level+1}...")
                         patches = self._get_surgical_escalation(
@@ -1139,7 +1159,8 @@ class SandboxManager:
                             current_config=current_config,
                             next_level_config=ladder[current_level + 1],
                             pod_yaml=(pod_context or {}).get("yaml", ""),
-                            active_patches=active_patches
+                            active_patches=active_patches,
+                            uc_id=uc_id
                         )
                         if patches:
                             print(f"    [AI-SURGICAL] Applied patches: {list(patches.keys())}")
@@ -1219,7 +1240,12 @@ class SandboxManager:
                 total_attempts=attempts
             )
             if reflection:
-                print(f"    [AI-REFLECT] Insight: {reflection.get('root_cause')}")
+                # /reflect returns 'root_cause_summary', not 'root_cause'
+                summary = reflection.get('root_cause_summary') or reflection.get('root_cause') or reflection.get('human_readable', 'No insight returned')
+                print(f"    [AI-REFLECT] Insight: {summary}")
+                rec = reflection.get('recommendation')
+                if rec:
+                    print(f"    [AI-REFLECT] Recommendation: {rec}")
         except:
             pass
 
@@ -1254,6 +1280,7 @@ class SandboxManager:
             "/etc/sudoers",      # sudo rules
             "/run/containerd",   # container runtime socket
             "/var/lib/kubelet",  # kubelet secrets/config
+            "/var/log",          # Host logs (Permission trap for non-root)
         )
 
         if new_spec.volumes:
@@ -1435,9 +1462,18 @@ class SandboxManager:
         new_spec.host_network  = config.get("hostNetwork", False)
         new_spec.host_ipc      = config.get("hostIPC", False)
 
+        # Sanitize dnsPolicy: If hostNetwork is stripped, ClusterFirstWithHostNet becomes invalid
+        if not new_spec.host_network and new_spec.dns_policy == "ClusterFirstWithHostNet":
+            new_spec.dns_policy = "ClusterFirst"
+
         for container in new_spec.containers:
             # WIPE the drifted security context to ensure we start from the ladder's baseline.
             container.security_context = client.V1SecurityContext()
+            
+            # SCRUB hostPort: If hostNetwork is stripped, retaining hostPort causes scheduling failures
+            if container.ports:
+                for port in container.ports:
+                    port.host_port = None
 
             # ── PER-CONTAINER INTENT CLASSIFICATION ──────────────────────
             # Determine what role this container plays before applying any
@@ -1770,9 +1806,9 @@ class SandboxManager:
                     return {"name": profile_key, "caps": profile["caps"]}
         return None
 
-    def _get_surgical_escalation(self, logs: str, current_config: Dict, 
+    def _get_surgical_escalation(self, logs: str, current_config: Dict,
                                 next_level_config: Dict, pod_yaml: str,
-                                active_patches: list = None) -> Dict:
+                                active_patches: list = None, uc_id: str = "") -> Dict:
         """Call AI to pick specific fields from the next level."""
         try:
             payload = {
@@ -1780,6 +1816,7 @@ class SandboxManager:
                 "current_config": current_config,
                 "next_level_config": next_level_config,
                 "pod_yaml": pod_yaml,
+                "uc_id": uc_id,  # UC-context so the AI knows which field types are valid
             }
             resp = _llm.analyze_ladder_level(payload)
             # Circuit breaker/None guard: if circuit is open, resp will be None.

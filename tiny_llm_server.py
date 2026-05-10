@@ -101,11 +101,20 @@ def validate_patches(patches: list, full_ladder: list) -> list:
     for p in patches:
         ptype = p.get("type")
         if ptype == "capability":
-            cap = p.get("add", "").upper()
+            cap = p.get("add", "").upper().replace("CAP_", "")  # strip CAP_ prefix LLM sometimes adds
             if cap in VALID_CAPABILITIES:
+                # Fix #10: Normalise to canonical upper form regardless of what LLM sent
+                p["add"] = cap
                 valid.append(p)
             else:
-                print(f"      > [VALIDATION] Rejected unknown capability: '{cap}'")
+                # Fix #10: Fuzzy match — catches lowercase/mixed-case variants
+                match = next((v for v in VALID_CAPABILITIES if v.lower() == cap.lower()), None)
+                if match:
+                    print(f"      > [VALIDATION] Auto-corrected capability '{p.get('add')}' → '{match}'")
+                    p["add"] = match
+                    valid.append(p)
+                else:
+                    print(f"      > [VALIDATION] Rejected unknown capability: '{cap}'")
         elif ptype == "jump":
             target = p.get("target_level", -1)
             if isinstance(target, int) and 0 <= target < len(full_ladder):
@@ -574,32 +583,32 @@ async def suggest(request: SuggestRequest):
                     json={
                         "model": "meta/llama-3.1-70b-instruct",
                         "messages": messages,
-                        "max_tokens": 512,
+                        "max_tokens": 1024,
                         "temperature": 0.1,
                         "stream": False,
                     },
                     timeout=140,  # Must exceed LLMClient._INITIAL_TMO (130s) + buffer
                 )
                 resp.raise_for_status()
+                
+                raw_text = resp.json()['choices'][0]['message']['content'].strip()
+                print(f"      > [NVIDIA] Raw Response (first 100 chars): {raw_text[:100]}...")
+                
+                # Robust JSON extraction: find the first '{' and last '}'
+                match = re.search(r'(\{.*\})', raw_text, re.DOTALL)
+                if not match:
+                    print(f"      > [NVIDIA ERROR] No JSON object found in response.")
+                    raise ValueError("No JSON object found")
+                    
+                text = match.group(1)
+                result = json.loads(text)
+                print(f"      > [NVIDIA] Suggest OK")
                 break
-            except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as e:
+            except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError, ValueError, json.JSONDecodeError) as e:
                 if attempt == max_retries - 1:
                     raise e
-                print(f"      > [NVIDIA] Timeout on attempt {attempt+1}, retrying...")
+                print(f"      > [NVIDIA] Error on attempt {attempt+1} ({e}), retrying...")
                 await asyncio.sleep((2 ** attempt) + random.uniform(0, 1))
-
-        raw_text = resp.json()['choices'][0]['message']['content'].strip()
-        print(f"      > [NVIDIA] Raw Response (first 100 chars): {raw_text[:100]}...")
-        
-        # Robust JSON extraction: find the first '{' and last '}'
-        match = re.search(r'(\{.*\})', raw_text, re.DOTALL)
-        if not match:
-            print(f"      > [NVIDIA ERROR] No JSON object found in response.")
-            raise ValueError("No JSON object found")
-            
-        text = match.group(1)
-        print(f"      > [NVIDIA] Suggest OK")
-        result = json.loads(text)
         # Validate BEFORE caching — engine and cache must always have identical patches.
         # If we cache the unvalidated result, the engine gets the validated version
         # but the cache stores the bad one, causing sync drift on repeated calls.
@@ -888,8 +897,46 @@ async def analyze_ladder_level(request: Request):
     current_cfg = data.get("current_config", {})
     next_cfg = data.get("next_level_config", {})
     pod_yaml = data.get("pod_yaml", "")
+    uc_id = data.get("uc_id", "")
 
-    prompt = f"""
+    # ── UC-AWARE CONSTRAINT BLOCK ─────────────────────────────────────────────
+    # Each UC has a STRICT set of fields it is allowed to suggest.
+    # This prevents the AI from hallucinating irrelevant fixes:
+    # e.g. suggesting 'runAsUser' on a UC-08 (resource limits) ladder.
+    UC_CONSTRAINTS = {
+        "UC-01": (
+            "UC-01 (Privileged Mode Remediation): You MAY only suggest fields that appear in "
+            "NEXT_LEVEL_CONFIG. Valid fields: runAsUser, add_caps, readOnlyRootFilesystem, "
+            "allowPrivilegeEscalation, volume_mounts. "
+            "Do NOT suggest cpu/memory limits, RBAC rules, or network policies."
+        ),
+        "UC-05": (
+            "UC-05 (Non-Root Container Remediation): You MAY only suggest fields that appear in "
+            "NEXT_LEVEL_CONFIG. Valid fields: runAsUser, fsGroup, supplementalGroups, add_caps, "
+            "volume_mounts, readOnlyRootFilesystem. "
+            "Do NOT suggest cpu/memory limits, RBAC rules, or network policies."
+        ),
+        "UC-08": (
+            "UC-08 (Resource Limits Remediation): You MAY ONLY suggest resource limit fields: "
+            "'req' (requests) and 'lim' (limits) with cpu and memory sub-fields. "
+            "ABSOLUTELY FORBIDDEN: runAsUser, capabilities, add_caps, readOnlyRootFilesystem, "
+            "allowPrivilegeEscalation, volume_mounts, RBAC rules, network policies. "
+            "If the crash is not caused by resource exhaustion (OOMKilled/Throttling), "
+            "return empty surgical_patches."
+        ),
+        "UC-02": (
+            "UC-02 (RBAC Remediation): You MAY ONLY suggest changes to 'rules' (apiGroups, resources, verbs). "
+            "ABSOLUTELY FORBIDDEN: security context fields, capabilities, resource limits, network policies."
+        ),
+        "UC-03": (
+            "UC-03 (Network Policy Remediation): You MAY ONLY suggest changes to 'egress' or 'ingress' "
+            "policy rules. ABSOLUTELY FORBIDDEN: security context fields, capabilities, resource limits, RBAC rules."
+        ),
+    }
+    uc_constraint = UC_CONSTRAINTS.get(uc_id, "")
+    uc_constraint_block = f"\n\nUC-SPECIFIC CONSTRAINT ({uc_id}):\n{uc_constraint}" if uc_constraint else ""
+
+    prompt = f"""\
 POD_CONTEXT:
 {pod_yaml}
 
@@ -912,7 +959,7 @@ TASK: Return the surgical_patches JSON to fix the crash using the minimum permis
             json={
                 "model": "meta/llama-3.1-70b-instruct",
                 "messages": [
-                    {"role": "system", "content": SURGICAL_ESCALATION_PROMPT},
+                    {"role": "system", "content": SURGICAL_ESCALATION_PROMPT + uc_constraint_block},
                     {"role": "user", "content": prompt}
                 ],
                 "temperature": 0.1,
@@ -928,6 +975,42 @@ TASK: Return the surgical_patches JSON to fix the crash using the minimum permis
         return json.loads(match.group(1))
     except Exception as e:
         return {"error": str(e), "surgical_patches": {}, "rationale": "LLM fallback"}
+
+# =============================================================================
+# HEALTH CHECK ENDPOINTS (Fix #9)
+# =============================================================================
+
+@app.get("/health")
+async def health():
+    """Instant liveness check — returns server state without hitting NVIDIA API."""
+    return {
+        "status": "healthy",
+        "llm_available": bool(NVIDIA_API_KEY),
+        "cache_size": len(_CACHE),
+        "cache_max": _CACHE_MAX,
+        "memory_patterns": len(_CACHE),  # local cache count
+    }
+
+@app.get("/ready")
+async def ready():
+    """
+    Readiness probe — verifies the NVIDIA API endpoint is reachable.
+    Returns 200 if ready, 503 if LLM is unreachable.
+    Use this before starting a scan to avoid 140s timeout surprises.
+    """
+    if not NVIDIA_API_KEY:
+        return {"ready": False, "reason": "NVIDIA_API_KEY not set — fallback mode only"}
+    try:
+        probe = await asyncio.to_thread(
+            requests.get,
+            "https://integrate.api.nvidia.com",
+            timeout=5,
+        )
+        llm_ok = probe.status_code < 500
+    except Exception as e:
+        return {"ready": False, "reason": f"NVIDIA API unreachable: {e}"}
+    return {"ready": llm_ok, "reason": "ok" if llm_ok else "NVIDIA API returned server error"}
+
 
 if __name__ == "__main__":
     import uvicorn

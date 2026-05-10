@@ -1,0 +1,3075 @@
+import time
+import sys
+import uuid
+import copy
+import yaml
+import re
+import json
+import subprocess
+import traceback
+import threading
+import requests as _requests
+from dataclasses import dataclass, field
+from typing import List, Dict, Any, Optional, Tuple
+from kubernetes import client, config
+from kubernetes.stream import stream
+from compliance_guard import ComplianceGuard
+from remediation_memory import _memory
+from security_verdict import SecurityVerdictEngine, format_verdict_card
+
+# ── Environment Policy ───────────────────────────────────────────────────────
+# Prod environments are protected (scanned but never auto-applied).
+# All other namespaces (dev, staging, sandbox) have fixes auto-applied.
+PROD_NAMESPACES = {"prod", "production", "main"}
+
+# Module-level lock shared by all SandboxManager live-display calls so that
+# parallel UC threads don't overwrite each other's status lines.
+_PRINT_LOCK = threading.Lock()
+
+
+class LLMClient:
+    """
+    Singleton HTTP client for the local LLM server.
+
+    Adaptive timeout: starts at 15s, then tracks a rolling average of actual
+    response times and sets the next timeout to avg * 1.5 (capped at 20s).
+    This handles local-model cold-start (10-15s first call) without ever
+    blocking the remediation loop for an arbitrarily long static timeout.
+
+    Circuit breaker: after 3 consecutive failures the client skips LLM calls
+    for 30 s, then resets. The remediation loop always falls back to regex.
+    """
+
+    BASE_URL      = "http://localhost:8000"
+    # Timeouts MUST be larger than the server's own NVIDIA API timeout (140s).
+    _INITIAL_TMO  = 130  # seconds — 120s NVIDIA budget + 10s network buffer
+    _MAX_TMO      = 150  # hard ceiling above NVIDIA timeout
+    _BACKOFF_S    = 20   # circuit-breaker reset window — short enough to recover
+                         # within the same scan session (was 60s: too long for 50-pod scans)
+    _FAIL_THRESH  = 5    # consecutive failures before tripping
+
+    def __init__(self):
+        self._timeout          = self._INITIAL_TMO
+        self._response_times: List[float] = []
+        self._consecutive_fails = 0
+        self._tripped_at: Optional[float] = None
+        self._lock = threading.Lock()  # guards all mutable state for thread safety
+
+    # ------------------------------------------------------------------
+    # Public interface
+    # ------------------------------------------------------------------
+
+    def reflect(self, trial_log: list, uc_id: str, image: str, last_logs: str, total_attempts: int) -> Optional[dict]:
+        """Post-mortem analysis for exhausted ladders."""
+        payload = {
+            "trial_log": trial_log,
+            "uc_id": uc_id,
+            "image": image,
+            "last_logs": last_logs,
+            "total_attempts": total_attempts
+        }
+        return self._call("/reflect", payload)
+
+    def suggest(self, payload: dict) -> Optional[dict]:
+        """POST /suggest -- returns parsed JSON or None on any error."""
+        return self._call("/suggest", payload)
+
+    def diagnose(self, payload: dict) -> Optional[dict]:
+        """POST /diagnose -- returns parsed JSON or None on any error."""
+        return self._call("/diagnose", payload)
+
+    def analyze_drift(self, payload: dict) -> Optional[dict]:
+        """POST /analyze_drift -- holistic pre-ladder drift snapshot analysis.
+
+        Sends the complete pod YAML and any crash logs to the LLM for a
+        single, upfront 'what does this workload genuinely need?' analysis.
+        Returns a minimum-privilege recommendation (level + caps + volumes)
+        or None if the server is unreachable.
+        """
+        return self._call("/analyze_drift", payload)
+
+    # ------------------------------------------------------------------
+    # Internals
+    # ------------------------------------------------------------------
+
+    def _is_open(self) -> bool:
+        """Return True when the circuit breaker is tripped (skip LLM)."""
+        if self._tripped_at is None:
+            return False
+        if time.time() - self._tripped_at >= self._BACKOFF_S:
+            # Auto-reset after backoff window
+            self._consecutive_fails = 0
+            self._tripped_at = None
+            return False
+        return True
+
+    def analyze_ladder_level(self, payload: dict) -> Optional[dict]:
+        """Call the dedicated refinement endpoint for surgical escalation."""
+        return self._call("/analyze_ladder_level", payload)
+
+    def _call(self, endpoint: str, payload: dict) -> Optional[dict]:
+        with self._lock:
+            if self._is_open():
+                return None  # Circuit open -- skip silently
+            timeout = self._timeout
+
+        t0 = time.time()
+        try:
+            resp = _requests.post(
+                self.BASE_URL + endpoint,
+                json=payload,
+                timeout=timeout,
+            )
+            elapsed = time.time() - t0
+
+            if resp.status_code == 200:
+                with self._lock:
+                    self._record_success(elapsed)
+                return resp.json()
+
+            with self._lock:
+                self._record_failure()
+            return None
+
+        except _requests.exceptions.Timeout:
+            with self._lock:
+                self._timeout = min(self._timeout + 3, self._MAX_TMO)
+                self._record_failure()
+            return None
+
+        except Exception:
+            with self._lock:
+                self._record_failure()
+            return None
+
+    def _record_success(self, elapsed: float):
+        self._consecutive_fails = 0
+        self._tripped_at = None
+        # Keep a rolling window of the last 5 response times
+        self._response_times.append(elapsed)
+        self._response_times = self._response_times[-5:]
+        # Set next timeout to 1.5x the rolling average, capped at MAX_TMO
+        avg = sum(self._response_times) / len(self._response_times)
+        self._timeout = min(avg * 1.5, self._MAX_TMO)
+        self._timeout = max(self._timeout, 130)  # never drop below server's NVIDIA budget
+
+    def _record_failure(self):
+        self._consecutive_fails += 1
+        if self._consecutive_fails >= self._FAIL_THRESH:
+            self._tripped_at = time.time()  # Trip the breaker
+
+
+# Module-level singleton -- shared across all SandboxManager instances
+_llm = LLMClient()
+
+@dataclass
+class SandboxResult:
+    success: bool
+    level_used: int
+    fix_yaml: str
+    trial_log: List[str]
+    total_attempts: int
+    probe_status: str = "N/A"
+    best_config: Dict[str, Any] = None
+    validation_details: List[str] = None
+    applied_patches: List[Dict[str, Any]] = None
+    compliance_report: Dict[str, Any] = None
+    # ── CONFIDENCE-BASED SAFETY GATE (Improvement #9) ────────────────────────
+    # Scores how certain the engine is that this fix is correct and safe.
+    # Gates:
+    #   ≥ 0.95  → can be auto-applied in non-prod environments
+    #   0.80–0.95 → sandbox-validated, human review recommended before apply
+    #   0.60–0.80 → uncertain — suggest review, do not auto-apply
+    #   < 0.60  → refuse auto-remediation, flag for manual investigation
+    confidence: float = 1.0
+
+# ==============================================================================
+# DRIFT GUARDIAN: SANDBOX MANAGER (ITERATIVE ENGINE)
+# ==============================================================================
+
+class SandboxManager:
+
+    # ── IMAGE KNOWLEDGE BASE ──────────────────────────────────────────────────
+    # Per-image runtime requirements discovered empirically.
+    # Used by _build_sandbox_pod to pre-inject writable paths and skip
+    # guaranteed-fail ladder levels, preventing infinite CrashLoopBackOff loops.
+    #
+    # Fields:
+    #   writable_paths  - directories the process writes to at startup (runtime, not build time)
+    #   min_level       - lowest UC-01 ladder level that can possibly succeed
+    #                     (set to the level that first grants the required capability)
+    #   min_level_reason - why levels below min_level always fail
+    IMAGE_KNOWLEDGE_BASE = {
+        "nginx": {
+            "writable_paths": ["/var/cache/nginx", "/var/run", "/run", "/var/log/nginx", "/tmp"],
+            "min_level": 4,   # Level 4 = NET_BIND_SERVICE (port 80 requires it as non-root)
+            "min_level_reason": "Nginx binds port 80; requires NET_BIND_SERVICE as UID 1000",
+        },
+        "apache": {
+            "writable_paths": ["/var/run/apache2", "/var/log/apache2", "/tmp"],
+            "min_level": 4,
+            "min_level_reason": "Apache binds port 80/443; requires NET_BIND_SERVICE as UID 1000",
+        },
+        "httpd": {
+            "writable_paths": ["/usr/local/apache2/logs", "/tmp"],
+            "min_level": 4,
+            "min_level_reason": "httpd binds port 80; requires NET_BIND_SERVICE as UID 1000",
+        },
+        "redis": {
+            "writable_paths": ["/data", "/var/run/redis", "/tmp"],
+            "min_level": 2,   # Level 2 = CHOWN+FOWNER (redis chowns its data dir)
+            "min_level_reason": "Redis chowns /data at startup; requires CHOWN/FOWNER",
+        },
+        "postgres": {
+            # Postgres UID 999 check: forcing UID 1000 causes silent crash ('wrong ownership').
+            # Engine must skip to Level 10 (Image Default User) to allow UID 999.
+            "writable_paths": ["/var/run/postgresql", "/var/lib/postgresql/data", "/tmp"],
+            "min_level": 10,  # Level 10 = Image Default User (allows UID 999)
+            "min_level_reason": "Postgres requires its default UID (999); forced UID 1000 causes silent crash.",
+        },
+        "mysql": {
+            "writable_paths": ["/var/run/mysqld", "/tmp"],
+            "min_level": 10,
+            "min_level_reason": "MySQL requires its default UID; forced UID 1000 fails at startup.",
+        },
+        "mariadb": {
+            "writable_paths": ["/var/run/mysqld", "/tmp"],
+            "min_level": 10,
+            "min_level_reason": "MariaDB requires its default UID; forced UID 1000 fails at startup.",
+        },
+        "mongodb": {
+            "writable_paths": ["/data/db", "/data/configdb", "/var/run/mongodb", "/tmp"],
+            "min_level": 11,
+            "min_level_reason": "MongoDB entrypoint runs as root to chown /data/db; requires runAsUser:0 (Level 11)",
+        },
+        "mongo": {
+            # Intentionally shorter path list than 'mongodb' to produce a different
+            # remediation profile for test-combination diversity.
+            # /data/db and /data/configdb are EXCLUDED here — the engine's escalation
+            # ladder will detect the resulting FILESYSTEM_READONLY failure at Level 11
+            # and the LLM will suggest adding those paths as the surgical fix.
+            "writable_paths": ["/var/run/mongodb", "/tmp"],
+            "min_level": 11,
+            "min_level_reason": "MongoDB entrypoint runs as root to chown /data/db; requires runAsUser:0 (Level 11)",
+        },
+        "node": {
+            "writable_paths": ["/tmp"],
+            "min_level": 2,
+            "min_level_reason": "Node.js apps commonly write to /tmp for sessions/cache",
+        },
+        # ubuntu/debian: apt-get writes to /var/cache/apt and /var/lib/apt.
+        # Without these, any apt-based init script crashes immediately as non-root.
+        # Note: If the ubuntu image runs a long-lived server, the engine will still
+        # strip the apt chain and restore the default entrypoint.
+        "ubuntu": {
+            "writable_paths": ["/var/cache/apt", "/var/lib/apt", "/var/log/apt", "/tmp", "/run"],
+            "min_level": 2,
+            "min_level_reason": "Ubuntu apt init writes to /var/cache/apt and /var/lib/apt",
+        },
+        "debian": {
+            "writable_paths": ["/var/cache/apt", "/var/lib/apt", "/var/log/apt", "/tmp", "/run"],
+            "min_level": 2,
+            "min_level_reason": "Debian apt init writes to /var/cache/apt and /var/lib/apt",
+        },
+        # ── MONITORING STACK ─────────────────────────────────────────────────
+        "prometheus": {
+            "writable_paths": ["/prometheus", "/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Prometheus runs as nobody (UID 65534) by default; does not need elevated caps",
+        },
+        "grafana": {
+            "writable_paths": ["/var/lib/grafana", "/etc/grafana", "/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Grafana runs as grafana user (UID 472) by default",
+        },
+        "loki": {
+            "writable_paths": ["/loki", "/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Loki runs as loki user (UID 10001) by default",
+        },
+        "alertmanager": {
+            "writable_paths": ["/alertmanager", "/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Alertmanager runs as nobody (UID 65534) by default",
+        },
+        "jaeger": {
+            "writable_paths": ["/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Jaeger runs as non-root user (UID 1000) by default",
+        },
+        # ── GITOPS / SECRETS ─────────────────────────────────────────────────
+        "argocd": {
+            "writable_paths": ["/home/argocd", "/tmp"],
+            "min_level": 0,
+            "min_level_reason": "ArgoCD server runs as argocd user (UID 999) by default",
+        },
+        "vault": {
+            "writable_paths": ["/vault/data", "/vault/logs", "/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Vault runs as vault user by default; IPC_LOCK may be needed for memory locking",
+        },
+        "consul": {
+            "writable_paths": ["/consul/data", "/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Consul runs as consul user by default",
+        },
+        # ── STREAMING / SEARCH ───────────────────────────────────────────────
+        "kafka": {
+            "writable_paths": ["/var/lib/kafka", "/tmp"],
+            "min_level": 10,
+            "min_level_reason": "Kafka requires its default UID; forced UID 1000 causes data-dir ownership failure",
+        },
+        "zookeeper": {
+            "writable_paths": ["/var/lib/zookeeper", "/tmp"],
+            "min_level": 10,
+            "min_level_reason": "ZooKeeper requires its default UID; forced UID 1000 may fail to write transaction log",
+        },
+        "elasticsearch": {
+            "writable_paths": ["/usr/share/elasticsearch/data", "/tmp"],
+            "min_level": 10,
+            "min_level_reason": "Elasticsearch (UID 1000) requires ownership of its data directory; init may need vm.max_map_count",
+        },
+        # ── LOG SHIPPERS ─────────────────────────────────────────────────────
+        "fluentd": {
+            "writable_paths": ["/var/log/fluent", "/tmp"],
+            "min_level": 2,
+            "min_level_reason": "Fluentd reads host logs — needs DAC_READ_SEARCH to access /var/log as non-root",
+        },
+        "fluentbit": {
+            "writable_paths": ["/tmp"],
+            "min_level": 2,
+            "min_level_reason": "Fluent Bit reads host logs — needs DAC_READ_SEARCH to access /var/log as non-root",
+        },
+    }
+
+    # ── PROBE PROFILES ────────────────────────────────────────────────────────
+    # Per-image startup behaviour. Startup probes use failureThreshold * periodSeconds
+    # as the total startup budget. Higher values prevent false CrashLoopBackOff on
+    # slow-booting images (JVM warmup, schema migration, cache rebuild, etc.).
+    PROBE_PROFILES = {
+        # image_keyword:  (initial_delay, period, failure_threshold)  → total window
+        "postgres":       (5,  5,  24),  # 120 s  — initdb + WAL recovery
+        "mysql":          (5,  5,  24),  # 120 s  — InnoDB buffer pool load
+        "mariadb":        (5,  5,  24),  # 120 s
+        "mongo":          (5,  5,  24),  # 120 s  — journal replay
+        "elasticsearch":  (10, 10, 18), # 180 s  — index shard allocation
+        "kafka":          (10, 10, 18), # 180 s  — broker startup + topic sync
+        "cassandra":      (10, 10, 18), # 180 s  — gossip + commitlog replay
+        "jenkins":        (10, 10, 18), # 180 s  — plugin loading
+        "sonarqube":      (10, 10, 18), # 180 s  — Elasticsearch embedded
+        "grafana":        (5,  5,  18), # 90 s   — plugin init
+        "java":           (5,  10, 12), # 120 s  — JVM warmup
+        "spring":         (5,  10, 12), # 120 s  — Spring context load
+        "tomcat":         (5,  10, 12), # 120 s  — app deploy
+        "prometheus":     (10, 10, 18), # 180 s  — WAL replay + TSDB init
+        "redis":          (2,  3,  20), # 60 s   — AOF / RDB load
+        "rabbitmq":       (5,  5,  18), # 90 s   — cluster sync
+        "zookeeper":      (5,  5,  18), # 90 s
+    }
+
+    # ── CONTAINER ROLE → CAPABILITY CEILING ──────────────────────────────────
+    # Each container role has a maximum privilege ceiling it should NEVER exceed.
+    # Even if the pod-level config grants SYS_ADMIN, a 'metrics_exporter' role
+    # container will be capped and only receive what its role genuinely needs.
+    # This is the core of per-container least-privilege enforcement.
+    ROLE_CAP_CEILING = {
+        # Role                  allowed_caps (max set)                          max_uid  rofs
+        "main_app":           {"caps": None,  "max_uid": None,  "rofs": None},  # no ceiling — follows ladder
+        "log_shipper":        {"caps": ["DAC_READ_SEARCH", "DAC_OVERRIDE"],    "max_uid": 1000, "rofs": True},
+        # Active collectors (Prometheus, Telegraf) need DAC_READ_SEARCH to scrape host metrics.
+        # They are the ONLY metrics role that may add capabilities.
+        "metrics_collector":  {"caps": ["DAC_READ_SEARCH", "DAC_OVERRIDE"],   "max_uid": 1000, "rofs": False},
+        # Passive exporters (node-exporter, kube-state-metrics) need zero caps — they only
+        # expose pre-computed metrics over HTTP. Read-only filesystem is fine.
+        "metrics_exporter":   {"caps": [],    "max_uid": 1000,  "rofs": True},
+        "backup_agent":       {"caps": ["DAC_READ_SEARCH", "CHOWN", "FOWNER"], "max_uid": 1000, "rofs": False},
+        "sidecar":            {"caps": [],    "max_uid": 1000,  "rofs": True},  # generic helper — minimal
+        "init_helper":        {"caps": ["CHOWN", "FOWNER", "DAC_OVERRIDE"],   "max_uid": 0,    "rofs": False},
+        "service_mesh":       {"caps": ["NET_ADMIN", "NET_RAW"],              "max_uid": 1000, "rofs": True},
+        "debugger":           {"caps": ["SYS_PTRACE", "DAC_READ_SEARCH"],     "max_uid": 0,    "rofs": False},
+    }
+
+    def __init__(self, sandbox_ns="drift-sandbox"):
+        self.sandbox_ns = sandbox_ns
+        try:
+            config.load_kube_config()
+        except config.ConfigException:
+            config.load_incluster_config()
+        self.v1 = client.CoreV1Api()
+        self.rbac_v1 = client.RbacAuthorizationV1Api()
+        self.net_v1 = client.NetworkingV1Api()
+        self.custom_api = client.CustomObjectsApi() # For Cilium support
+        self._ensure_namespace()
+        self.cleanup_all_orphans()
+        self._warned_caps_this_build: set = set()  # deduplicate policy warnings per build
+
+        # ── 1. ORTHOGONAL CAPABILITY PROFILES ────────────────────────────────
+        # Functional groupings of capabilities that solve specific failure classes.
+        # This replaces the 'vertical ladder' where each level inherits all previous ones.
+        self.CAPABILITY_PROFILES = {
+            "filesystem": {
+                "caps": ["CHOWN", "FOWNER", "DAC_OVERRIDE"],
+                "purpose": "File ownership and permission operations"
+            },
+            "bind_low_port": {
+                "caps": ["NET_BIND_SERVICE"],
+                "purpose": "Bind to privileged ports < 1024"
+            },
+            "raw_network": {
+                "caps": ["NET_RAW"],
+                "purpose": "Raw sockets, ping, and packet operations"
+            },
+            "network_admin": {
+                "caps": ["NET_ADMIN"],
+                "purpose": "Advanced networking, routing, and iptables"
+            },
+            "identity_switch": {
+                "caps": ["SETUID", "SETGID", "SETPCAP"],
+                "purpose": "User and group identity switching"
+            },
+            "debugging": {
+                "caps": ["SYS_PTRACE"],
+                "purpose": "Process tracing and system debugging"
+            },
+            "kernel_admin": {
+                "caps": ["SYS_ADMIN"],
+                "purpose": "Broad kernel-level operations (Last Resort)"
+            }
+        }
+
+        # ── 2. CAPABILITY RISK TIERS ─────────────────────────────────────────
+        # Defines policy boundaries for automatic vs. reviewed application.
+        self.CAPABILITY_TIERS = {
+            "SAFE":      ["CHOWN", "FOWNER", "NET_BIND_SERVICE"],
+            "MEDIUM":    ["DAC_OVERRIDE", "SETUID", "SETGID", "NET_RAW"],
+            "DANGEROUS": ["NET_ADMIN", "SYS_PTRACE", "SYS_ADMIN"]
+        }
+
+        # ── 3. FAILURE-TO-PROFILE ROUTING ────────────────────────────────────
+        # Direct mapping from runtime error patterns to functional profiles.
+        self.FAILURE_TO_PROFILE = {
+            "bind permission denied":       "bind_low_port",
+            "port 80":                      "bind_low_port",
+            "read-only filesystem":         "filesystem",
+            "cannot create directory":      "filesystem",
+            "operation not permitted":      "filesystem",
+            "ping: socket: operation":      "raw_network",
+            "iptables":                     "network_admin",
+            "ptrace":                       "debugging",
+            "mount: permission denied":     "kernel_admin"
+        }
+
+        # Define exhaustive permission ladders for all 5 UCs
+        self.PERMISSION_LADDERS = {
+            "UC-01": [ # Privileged Mode (Refactored to Atomic Levels)
+                # CIS 5.2.5: allowPrivilegeEscalation MUST be explicitly False on every non-privileged level.
+                {"name": "Level 0: Ultra-Secure Baseline",                "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "automountServiceAccountToken": False, "drop_caps": ["ALL"], "add_caps": [], "readOnlyRootFilesystem": True, "hostPID": False, "hostNetwork": False, "hostIPC": False},
+                {"name": "Level 1: Writable rootfs (Atomic)",             "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": [], "readOnlyRootFilesystem": False, "hostPID": False, "hostNetwork": False, "hostIPC": False},
+                {"name": "Level 2: Basic file ops (CHOWN, FOWNER)",        "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["CHOWN", "FOWNER"], "readOnlyRootFilesystem": False},
+                {"name": "Level 3: Permission bypass (DAC_OVERRIDE)",      "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["DAC_OVERRIDE"], "readOnlyRootFilesystem": False},
+                {"name": "Level 4: Networking (NET_BIND_SERVICE)",         "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["NET_BIND_SERVICE"], "readOnlyRootFilesystem": False},
+                {"name": "Level 5: Raw networking (NET_RAW)",              "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["NET_RAW"], "readOnlyRootFilesystem": False},
+                {"name": "Level 6: Advanced networking (NET_ADMIN)",       "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["NET_ADMIN"], "readOnlyRootFilesystem": False},
+                {"name": "Level 7: Identity changes (SETUID, SETGID)",     "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["SETUID", "SETGID"], "readOnlyRootFilesystem": False},
+                {"name": "Level 8: Debugging (SYS_PTRACE)",               "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["SYS_PTRACE"], "readOnlyRootFilesystem": False},
+                {"name": "Level 9: Kernel control (SYS_ADMIN)",            "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "add_caps": ["SYS_ADMIN"], "readOnlyRootFilesystem": False},
+                # Level 10: Native UID only — NO extra caps. If the image needs DAC_OVERRIDE too,
+                # the AI surgical escalation will add it explicitly (Issue 3 fix).
+                {"name": "Level 10: Image Default User (Dynamic)",         "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": None, "drop_caps": ["ALL"], "add_caps": [], "readOnlyRootFilesystem": False},
+                {"name": "Level 11: Root user (Atomic)",                   "privileged": False, "allowPrivilegeEscalation": False, "runAsUser": 0, "drop_caps": ["ALL"], "readOnlyRootFilesystem": False},
+                {"name": "Level 12: PRIVILEGED MODE (CIS 5.2.1 VIOLATION)", "privileged": True, "allowPrivilegeEscalation": True, "runAsUser": 0, "readOnlyRootFilesystem": False},
+            ],
+            "UC-01-LOGGING-AGENT": [
+                {
+                    "name": "Level 0: Hardened Log Collector (Non-root)",
+                    "privileged": False,
+                    "allowPrivilegeEscalation": False,
+                    "runAsNonRoot": True,
+                    "runAsUser": 1000,
+                    "runAsGroup": 1000,
+                    "fsGroup": 1000,
+                    "automountServiceAccountToken": False,
+                    "drop_caps": ["ALL"],
+                    "add_caps": ["DAC_READ_SEARCH"],  # Read logs without root
+                    "readOnlyRootFilesystem": True,
+                    "tmpfs_mounts": ["/tmp"],
+                    "hostpath_mounts": [
+                        {"mountPath": "/var/log", "hostPath": "/var/log", "readOnly": True}
+                    ],
+                    "req": {"cpu": "25m", "memory": "32Mi", "ephemeral-storage": "50Mi"},
+                    "lim": {"cpu": "50m", "memory": "64Mi", "ephemeral-storage": "100Mi"}
+                },
+                {
+                    "name": "Level 1: Log Collector with Node Group Access (fsGroup 0)",
+                    "fsGroup": 0,
+                    "runAsNonRoot": True,
+                    "runAsUser": 1000,
+                    "add_caps": ["DAC_READ_SEARCH"]
+                },
+                {
+                    "name": "Level 2: Log Collector with Supplemental Groups (journald)",
+                    "supplementalGroups": [0, 4, 190], # root, adm, systemd-journal
+                    "runAsNonRoot": True,
+                    "runAsUser": 1000,
+                    "add_caps": ["DAC_READ_SEARCH"]
+                },
+                {
+                    "name": "Level 3: Log Collector as ROOT (Production Fallback)",
+                    "runAsUser": 0,
+                    "runAsNonRoot": False,
+                    "add_caps": ["DAC_READ_SEARCH", "DAC_OVERRIDE"]
+                }
+            ],
+            "UC-05": [ # Root Container
+                # PHASE 1: Atomic Levels (Non-cumulative)
+                # Each level now only adds the SPECIFIC capability it tests.
+                {"name": "Level 0: strict baseline",           "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "automountServiceAccountToken": False, "readOnlyRootFilesystem": True},
+                {"name": "Level 1: controlled writable paths",  "runAsUser": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "tmpfs_mounts": ["/tmp", "/var/cache", "/var/run", "/var/log"]},
+                {"name": "Level 2: port binding (Atomic)",      "runAsUser": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"], "add_caps": ["NET_BIND_SERVICE"]},
+                {"name": "Level 3: group-based file access",    "runAsUser": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "fsGroup": 2000, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
+                {"name": "Level 4: extended group access",      "runAsUser": 1000, "runAsNonRoot": True, "allowPrivilegeEscalation": False, "supplementalGroups": [33, 101, 999], "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
+                {"name": "Level 5: nginx native UID (101)",     "runAsUser": 101,  "runAsNonRoot": True, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
+                {"name": "Level 6: nobody fallback (65534)",    "runAsUser": 65534,"runAsNonRoot": True, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": False, "drop_caps": ["ALL"]},
+                # Levels 7-9: root user with atomic capability sets
+                {"name": "Level 7: root minimal (Atomic)", "runAsUser": 0, "allowPrivilegeEscalation": False, "drop_caps": ["ALL"], "add_caps": ["NET_BIND_SERVICE"], "readOnlyRootFilesystem": False},
+                {"name": "Level 8: root with file caps (Atomic)", "runAsUser": 0, "allowPrivilegeEscalation": False, "drop_caps": ["ALL"], "add_caps": ["CHOWN", "FOWNER"], "readOnlyRootFilesystem": False},
+                {"name": "Level 9: root with identity caps (Atomic)", "runAsUser": 0, "allowPrivilegeEscalation": False, "drop_caps": ["ALL"], "add_caps": ["SETUID", "SETGID"], "readOnlyRootFilesystem": False}
+            ],
+            "UC-08": [ # Resource Limits
+                {"name": "Level 0: Ultra-tight", "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "automountServiceAccountToken": False, "drop_caps": ["ALL"], "readOnlyRootFilesystem": True, "req": {"cpu": "25m", "memory": "32Mi", "ephemeral-storage": "50Mi"}, "lim": {"cpu": "50m", "memory": "64Mi", "ephemeral-storage": "100Mi"}},
+                {"name": "Level 1: Tight", "req": {"cpu": "50m", "memory": "64Mi"}, "lim": {"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "256Mi"}},
+                {"name": "Level 2: Standard", "req": {"cpu": "100m", "memory": "128Mi"}, "lim": {"cpu": "250m", "memory": "256Mi", "ephemeral-storage": "512Mi"}},
+                {"name": "Level 3: Medium", "req": {"cpu": "250m", "memory": "256Mi"}, "lim": {"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "1Gi"}},
+                {"name": "Level 4: Relaxed", "req": {"cpu": "500m", "memory": "512Mi"}, "lim": {"cpu": "1000m", "memory": "1Gi", "ephemeral-storage": "2Gi"}},
+                {"name": "Level 5: High", "req": {"cpu": "1000m", "memory": "1Gi"}, "lim": {"cpu": "2000m", "memory": "2Gi", "ephemeral-storage": "5Gi"}},
+                {"name": "Level 6: Very high", "req": {"cpu": "2000m", "memory": "2Gi"}, "lim": {"cpu": "4000m", "memory": "4Gi", "ephemeral-storage": "10Gi"}}
+            ],
+            "UC-02": [ # Excessive RBAC
+                {"name": "Level 0: minimal read", "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "readOnlyRootFilesystem": True, "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]}]},
+                {"name": "Level 1: add watch", "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch"]}]},
+                {"name": "Level 2: read core non-sensitive resources", "rules": [{"apiGroups": [""], "resources": ["pods", "services", "endpoints", "events"], "verbs": ["get", "list", "watch"]}]},
+                {"name": "Level 3: config-level access", "rules": [{"apiGroups": [""], "resources": ["pods", "services", "endpoints", "events", "configmaps"], "verbs": ["get", "list", "watch"]}]},
+                {"name": "Level 4: sensitive read", "rules": [{"apiGroups": [""], "resources": ["pods", "services", "endpoints", "events", "configmaps", "secrets"], "verbs": ["get", "list", "watch"]}]},
+                {"name": "Level 5: workload visibility", "rules": [{"apiGroups": [""], "resources": ["pods", "services", "endpoints", "events", "configmaps", "secrets"], "verbs": ["get", "list", "watch"]}, {"apiGroups": ["apps"], "resources": ["deployments", "replicasets", "statefulsets", "daemonsets"], "verbs": ["get", "list", "watch"]}]},
+                {"name": "Level 6: limited write", "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]}, {"apiGroups": [""], "resources": ["services", "endpoints", "events", "configmaps", "secrets"], "verbs": ["get", "list", "watch"]}, {"apiGroups": ["apps"], "resources": ["deployments", "replicasets", "statefulsets", "daemonsets"], "verbs": ["get", "list", "watch"]}]},
+                {"name": "Level 7: service-level write", "rules": [{"apiGroups": [""], "resources": ["pods", "services", "configmaps"], "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]}, {"apiGroups": [""], "resources": ["endpoints", "events", "secrets"], "verbs": ["get", "list", "watch"]}, {"apiGroups": ["apps"], "resources": ["deployments", "replicasets", "statefulsets", "daemonsets"], "verbs": ["get", "list", "watch"]}]},
+                {"name": "Level 8: workload management", "rules": [{"apiGroups": [""], "resources": ["pods", "services", "configmaps"], "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]}, {"apiGroups": [""], "resources": ["endpoints", "events", "secrets"], "verbs": ["get", "list", "watch"]}, {"apiGroups": ["apps"], "resources": ["deployments", "replicasets", "statefulsets", "daemonsets"], "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]}]},
+                {"name": "Level 9: full namespace admin", "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]}
+            ],
+            "UC-03": [ # Network Policies (Egress-focused)
+                {"name": "Level 0: deny all egress", "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "drop_caps": ["ALL"], "readOnlyRootFilesystem": True, "policyTypes": ["Egress"], "egress": []},
+                {"name": "Level 1: DNS only", "policyTypes": ["Egress"], "egress": [{"ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}], "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}]}]},
+                {"name": "Level 2: DNS + same-namespace pods", "policyTypes": ["Egress"], "egress": [{"to": [{"podSelector": {}}]}, {"ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}], "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}]}]},
+                {"name": "Level 3: DNS + specific pods (label-based)", "policyTypes": ["Egress"], "egress": [{"to": [{"podSelector": {"matchLabels": {"app": "dependent-service"}}}]}, {"ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}], "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}]}]},
+                {"name": "Level 4: DNS + cluster-internal services", "policyTypes": ["Egress"], "egress": [{"to": [{"namespaceSelector": {}}]}, {"ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}], "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}]}]},
+                {"name": "Level 4.5: Cilium DNS (FQDN-based egress)", "cilium": True, "spec": {
+                    "egress": [{"toFQDNs": [{"matchPattern": "*.google.com"}, {"matchPattern": "*.openai.com"}], "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}]}]}]
+                }},
+                {"name": "Level 5: DNS + specific CIDRs", "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.0.0.0/8"}}]}, {"ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}], "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}]}]},
+                {"name": "Level 6: allow all egress", "policyTypes": ["Egress"], "egress": [{}]}
+            ],
+            "UC-03-INGRESS": [ # Network Policies (Ingress-focused)
+                {"name": "Level 0: no ingress", "policyTypes": ["Ingress"], "ingress": []},
+                {"name": "Level 1: allow from same namespace", "policyTypes": ["Ingress"], "ingress": [{"from": [{"podSelector": {}}]}]},
+                {"name": "Level 2: allow from specific pods (label-based)", "policyTypes": ["Ingress"], "ingress": [{"from": [{"podSelector": {"matchLabels": {"role": "frontend"}}}]}]},
+                {"name": "Level 2.5: Cilium L7 (HTTP Method/Path filtering)", "cilium": True, "spec": {
+                    "ingress": [{"fromEndpoints": [{"matchLabels": {"role": "frontend"}}], "toPorts": [{"ports": [{"port": "80", "protocol": "TCP"}], "rules": {"http": [{"method": "GET", "path": "/api/v1/.*"}]}}]}]
+                }},
+                {"name": "Level 3: allow from ingress-nginx namespace", "policyTypes": ["Ingress"], "ingress": [{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}}]}]},
+                {"name": "Level 4: allow from ingress-nginx + required ports (80/443)", "policyTypes": ["Ingress"], "ingress": [{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}}], "ports": [{"port": 80}, {"port": 443}]}]},
+                {"name": "Level 5: allow from specific CIDRs", "policyTypes": ["Ingress"], "ingress": [{"from": [{"ipBlock": {"cidr": "192.168.0.0/16"}}]}]},
+                {"name": "Level 6: allow all ingress", "policyTypes": ["Ingress"], "ingress": [{}]}
+            ]
+        }
+
+        # ERROR-DRIVEN SEARCH: Maps known failure patterns directly to the minimum
+        # ladder level that provides the required capability. This avoids linear
+        # escalation and skips irrelevant intermediate levels entirely.
+        self.FAILURE_TO_TARGET_LEVEL = {
+            "UC-01": {
+                "PORT_BIND_FAILED":     4,  # Level 4: NET_BIND_SERVICE
+                "PORT 80":              4,
+                "PORT 443":             4,
+                "PRIVILEGED PORT":      4,
+                "PERMISSION_DENIED":    2,  # Start at basic file ops if generic permission denied
+            },
+            "UC-05": {},  # Architectural-First: AI must fix with volumes/fsGroup before escalating.
+            "UC-08": {
+                "OOMKILLED":            2,  # Need more memory -> Level 2 (Standard)
+                "OUT OF MEMORY":        2,
+                "MEMORY":               3,  # Still OOM at Standard -> Level 3 (Medium)
+                "CPU_THROTTLE":         3,  # Need more CPU -> Level 3 (Medium)
+                "THROTTLING":           3,  # Kubernetes throttle event keyword
+                "EVICTED":              4,  # Node evicted due to resource pressure -> Level 4
+            },
+            # UC-08 failures that are NOT resource-related (wrong UC scope).
+            # These should abort the UC-08 ladder immediately -- they need a
+            # different UC (e.g., UC-05 for permissions) to fix them.
+            "UC-08-OUT-OF-SCOPE": {
+                "PERMISSION_DENIED",
+                "CONFIG_MISSING",
+                "CRASHLOOPBACKOFF",
+                "FILESYSTEM_READONLY",
+            },
+            "UC-02": {
+                "FORBIDDEN":            2,  # 403 Forbidden -> add more resources
+                "403":                  3,  # Persistent 403 -> add configmap access
+                "UNAUTHORIZED":         1,  # 401 -> add watch verb first
+            },
+            "UC-03": {
+                "CONNECTION_REFUSED":   2,  # Can't reach service -> allow same-ns pods
+                "TIMEOUT":              3,  # Wider connectivity needed -> label-based
+                "DNS":                  1,  # DNS failure -> allow DNS egress
+                "NAME_RESOLUTION":      1,  # DNS failure -> allow DNS egress
+            },
+        }
+
+    def _classify_container_intent(self, container) -> str:
+        """
+        Classify a container's role based on its name, image, and command.
+        Returns a role key that maps to ROLE_CAP_CEILING.
+
+        This is the foundation of per-container least-privilege:
+        a log-shipper sidecar should NEVER get NET_ADMIN even if the
+        main app legitimately needs it.
+        """
+        name  = (container.name  or "").lower()
+        image = (container.image or "").lower()
+        cmd   = " ".join((container.command or []) + (container.args or [])).lower()
+
+        # ── Service mesh / network proxy ──────────────────────────────────────
+        if any(x in name or x in image for x in ["envoy", "istio", "linkerd", "proxy", "sidecar-proxy"]):
+            return "service_mesh"
+
+        # ── Debugger / tracing ────────────────────────────────────────────────
+        if any(x in name or x in image for x in ["debug", "trace", "gdb", "strace", "perf"]):
+            return "debugger"
+
+        # ── Metrics / observability ───────────────────────────────────────────
+        if any(x in name or x in image for x in
+               ["exporter", "metric", "prometheus", "telegraf", "statsd",
+                "datadog", "newrelic", "otel", "collector"]):
+            # Distinguish between active collectors (need caps) vs passive exporters (zero caps)
+            if any(x in name or x in image for x in ["prometheus", "collector", "agent", "telegraf", "datadog", "newrelic", "vector"]):
+                return "metrics_collector"
+            return "metrics_exporter"
+
+        # ── Log shippers ──────────────────────────────────────────────────────
+        if any(x in name or x in image for x in
+               ["log", "fluentd", "fluentbit", "fluent", "logstash",
+                "filebeat", "vector", "shipper"]):
+            return "log_shipper"
+
+        # ── Backup agents ─────────────────────────────────────────────────────
+        if any(x in name or x in image for x in
+               ["backup", "restore", "dump", "archive", "pgdump", "mysqldump"]):
+            return "backup_agent"
+
+        # ── Init / setup helpers (short-lived) ────────────────────────────────
+        if any(x in name or x in image for x in ["init", "setup", "migrate", "migration"]):
+            return "init_helper"
+
+        # ── Generic sidecar (sleep, helper) ──────────────────────────────────
+        is_noop = all(
+            t.strip() in ("", "sleep", "infinity", "3600", "86400", "&&", "||",
+                          "sh", "bash", "-c", "/bin/sh", "/bin/bash", "while", "true", "do", "done")
+            for t in cmd.replace(";", " ").split()
+        ) if cmd else False
+        if is_noop and name not in ["app", "main", "server", "api", "web"]:
+            return "sidecar"
+
+        # ── Default: treat as main application ───────────────────────────────
+        return "main_app"
+
+    def _apply_container_ceiling(self, container, role: str, pod_config: dict):
+        """
+        Apply the ROLE_CAP_CEILING for this container role.
+        Any caps in pod_config[add_caps] that are NOT in the ceiling are silently dropped.
+        This prevents privilege bleed: main app's NET_ADMIN won't contaminate the sidecar.
+        """
+        if role not in self.ROLE_CAP_CEILING:
+            # Unknown role — log and fall through with no ceiling (safest default)
+            print(f"    [ROLE-CEILING-WARN] Unknown role '{role}' for container '{getattr(container, 'name', '?')}' — no ceiling applied (treating as main_app)")
+            return
+        ceiling = self.ROLE_CAP_CEILING.get(role, self.ROLE_CAP_CEILING["main_app"])
+        if ceiling["caps"] is None:
+            return  # main_app: no ceiling, follows ladder exactly
+
+        ctx = container.security_context
+        if not ctx:
+            return
+
+        # Cap the capability list to the ceiling
+        if ctx.capabilities and ctx.capabilities.add:
+            allowed = set(ceiling["caps"])
+            dropped = [c for c in ctx.capabilities.add if c not in allowed]
+            if dropped:
+                print(f"    [ROLE-CEILING] Container '{container.name}' ({role}): dropping {dropped} — exceeds role ceiling")
+            ctx.capabilities.add = [c for c in ctx.capabilities.add if c in allowed] or None
+
+        # Cap UID: sidecar/metrics should never run as root
+        if ceiling["max_uid"] is not None:
+            # Guard against None comparison — ctx.run_as_user may not be set yet
+            current_uid = ctx.run_as_user if ctx.run_as_user is not None else ceiling["max_uid"]
+            if current_uid > ceiling["max_uid"]:
+                if ceiling["max_uid"] > 0:
+                    ctx.run_as_user = ceiling["max_uid"]
+            if ceiling["max_uid"] > 0:
+                ctx.run_as_non_root = True
+
+        # Enforce ROFS for roles that don't need filesystem writes
+        if ceiling["rofs"] is True and ctx.read_only_root_filesystem is not True:
+            ctx.read_only_root_filesystem = True
+
+    def _ensure_namespace(self):
+        try:
+            self.v1.read_namespace(self.sandbox_ns)
+        except client.exceptions.ApiException as e:
+            if e.status == 404:
+                ns = client.V1Namespace(metadata=client.V1ObjectMeta(name=self.sandbox_ns))
+                self.v1.create_namespace(ns)
+
+    # -- Live-display helpers --------------------------------------------------
+    _LIVE_COL = 110  # width of the overwrite line
+
+    def _live(self, msg: str):
+        """Print a live status update (overwrites the current stderr line)."""
+        with _PRINT_LOCK:
+            line = f"  ~  {msg}"
+            line = line[:self._LIVE_COL].ljust(self._LIVE_COL)
+            print(f"\r{line}", end="", flush=True, file=sys.stderr)
+
+    def _live_clear(self):
+        """Erase the live status line."""
+        with _PRINT_LOCK:
+            print(f"\r{' ' * (self._LIVE_COL + 6)}\r", end="", flush=True, file=sys.stderr)
+
+
+    def run_iterative_remediation(self, pod_name: str, namespace: str, uc_id: str, base_pod: client.V1Pod = None) -> SandboxResult:
+        """
+        Refactored Iterative Remediation Engine:
+        1. Sticky Drift Analysis (Phase -1): Initial context to set the floor.
+        2. Surgical Escalation: AI picks minimum required permissions from the NEXT ladder level.
+        3. Replacement Model: New suggestions replace previous guesses to avoid permission creep.
+        """
+        trial_log = []
+        attempts = 0
+        original_logs = ""  # BUG-02 FIX: guarantee initialization
+        
+        # 1. Load original pod context
+        original_pod = base_pod or self.v1.read_namespaced_pod(pod_name, namespace)
+        safe_pod_name = original_pod.metadata.name
+        image = original_pod.spec.containers[0].image
+        pod_context = self._extract_pod_context(original_pod)
+        ladder = self.PERMISSION_LADDERS.get(uc_id, self.PERMISSION_LADDERS["UC-01"])
+        
+        # NEW: WORKLOAD FINGERPRINTING
+        # Extract security-relevant features to ensure cache hits are context-aware.
+        pod_fingerprint = self._extract_security_profile(original_pod)
+        print(f"    [FINGERPRINT] UC={uc_id} Image={image} Workload={pod_fingerprint['workload_type']}")
+
+        # ── PRE-SCAN BROKEN POD DETECTION ─────────────────────────────────────
+        # If ANY container in the SOURCE pod is already in Error/CrashLoopBackOff
+        # BEFORE we start hardening, the app is broken independent of security.
+        # Scanning it would waste 15+ minutes and always result in FAILED.
+        # We detect this early and emit an advisory instead.
+        try:
+            source_pod = self.v1.read_namespaced_pod(pod_name, namespace)
+            broken_containers = []
+            for cs in (source_pod.status.container_statuses or []):
+                w = cs.state.waiting
+                if w and w.reason in ("CrashLoopBackOff", "Error", "OOMKilled", "CreateContainerConfigError"):
+                    broken_containers.append(f"{cs.name} ({w.reason})")
+            if broken_containers:
+                print(f"    [PRE-SCAN] ⚠ Source pod has broken containers before hardening: {broken_containers}")
+                print(f"    [PRE-SCAN] Application is broken independently of security. Fix the app first.")
+                print(f"    [PRE-SCAN] Drift Guardian will attempt remediation but expect APPLICATION_BROKEN result.")
+        except Exception:
+            pass  # sandbox pods won't have source status — safe to skip
+        
+        # If it's a logging agent, use the specialized ladder
+        if pod_fingerprint["workload_type"] == "logging" and uc_id == "UC-01":
+            print(f"    [WORKLOAD-DETECT] Identified LOGGING workload. Switching to specialized ladder.")
+            ladder = self.PERMISSION_LADDERS["UC-01-LOGGING-AGENT"]
+        elif pod_fingerprint["workload_type"] == "monitoring" and uc_id == "UC-01":
+             # Fallback: monitoring agents often need similar host access
+             print(f"    [WORKLOAD-DETECT] Identified MONITORING workload. Using logging ladder as baseline.")
+             ladder = self.PERMISSION_LADDERS["UC-01-LOGGING-AGENT"]
+
+        # PHASE 0: DRIFT MEMORY LOOKUP (Jump-Start, not Bypass)
+        # If we have seen this image + error pattern before and solved it,
+        # we use memory to set the starting ladder level, skipping known-useless
+        # lower levels. The AI still runs Phase -1 to validate and augment the
+        # memory suggestion — memory never bypasses the AI entirely.
+        _memory_starting_level = 0
+        _memory_preload_patches = []
+        try:
+            original_logs = self.get_logs(pod_name)
+            known_fix = _memory.lookup(uc_id, image, original_logs[:500], pod_fingerprint=pod_fingerprint)
+            if known_fix:
+                _memory_starting_level = known_fix["level_used"]
+                _memory_preload_patches = known_fix.get("patches", [])
+                print(f"    [MEMORY-HIT] [{uc_id}] Found verified fix for {image} at Level {_memory_starting_level}. "
+                      f"Using as jump-start — AI will validate before applying.")
+            else:
+                print(f"    [MEMORY-MISS] [{uc_id}] No cached fix for {image}. Starting fresh ladder walk with AI guidance.")
+        except Exception as e:
+            print(f"    [MEMORY-ERROR] Lookup failed: {e}")
+
+        # DRIFT STATE (Sticky Floor): These stay through the whole session.
+        drift_patches = []
+        drift_overrides = {}
+        
+        # SESSION STATE (Surgical): These are REPLACED when the AI suggests a new path.
+        session_patches = []   # Volume/Env patches
+        session_overrides = {} # Cap/User overrides
+
+        try:
+            # PHASE -1: DRIFT SNAPSHOT ANALYSIS (always runs — even on memory hits)
+            # AI analyses the live pod state and crash logs upfront. This runs
+            # regardless of whether memory found a cached fix, because:
+            #   - The environment may have changed since the fix was recorded
+            #   - AI can override memory's starting level if it sees a better answer
+            #   - Low-confidence results are still advisory, not discarded
+            original_logs = self.get_logs(pod_name)
+
+            snapshot_payload = {
+                "pod_yaml": pod_context.get("yaml", ""),
+                "crash_logs": original_logs[:2000],
+                "image": image,
+                "uc_id": uc_id,
+                "ladder": [{"level": i, "name": l.get("name", "")} for i, l in enumerate(ladder)],
+                "security_profile": pod_fingerprint,
+                "memory_suggested_level": _memory_starting_level,  # let AI know what memory thinks
+            }
+
+            drift_rec = _llm.analyze_drift(snapshot_payload)
+            if drift_rec:
+                confidence = drift_rec.get("confidence", 0)
+                ai_level   = drift_rec.get("recommended_level")
+                ai_caps    = drift_rec.get("required_capabilities", [])
+
+                # Always apply volume/patch suggestions regardless of confidence.
+                # Volumes are additive and safe — adding an emptyDir never makes
+                # a pod less secure.
+                for vol in drift_rec.get("required_volumes", []):
+                    drift_patches.append({"type": "volume", **vol})
+
+                # Apply capability and UID overrides only if confidence meets the
+                # environment-aware threshold — these are security-sensitive fields.
+                # Dev: 0.55 | Staging: 0.70 | Production: 0.85
+                # (Thresholds are intentionally lower than before so more AI signal
+                # gets through; the sandbox still validates every config anyway.)
+                cap_threshold = 0.55
+                if namespace.lower() in PROD_NAMESPACES:
+                    cap_threshold = 0.85
+                elif "staging" in namespace.lower():
+                    cap_threshold = 0.70
+
+                if confidence >= cap_threshold:
+                    if ai_caps:
+                        drift_overrides["add_caps"] = [c.upper().replace("CAP_", "") for c in ai_caps]
+                    if drift_rec.get("run_as_user") is not None:
+                        drift_overrides["runAsUser"] = drift_rec["run_as_user"]
+                    print(f"    [DRIFT-AI] Confidence {confidence:.2f} >= {cap_threshold:.2f}: "
+                          f"Level {ai_level}, caps={ai_caps} applied to drift floor.")
+                else:
+                    # Low confidence: log as advisory only. Do not apply to drift floor
+                    # but still pre-load patches (volumes are safe).
+                    print(f"    [DRIFT-AI] Low confidence ({confidence:.2f} < {cap_threshold:.2f}): "
+                          f"AI suggests Level {ai_level}, caps={ai_caps} — advisory only, sandbox will decide.")
+
+                # AI level override: if AI recommends starting HIGHER than memory
+                # (meaning it detects a more complex failure class), trust the AI.
+                if ai_level is not None and ai_level > _memory_starting_level:
+                    print(f"    [DRIFT-AI] AI recommends Level {ai_level} > memory Level {_memory_starting_level}. "
+                          f"Overriding jump-start to AI recommendation.")
+                    _memory_starting_level = ai_level
+                elif ai_level is not None and ai_level < _memory_starting_level:
+                    print(f"    [DRIFT-AI] AI recommends Level {ai_level} < memory Level {_memory_starting_level}. "
+                          f"Keeping memory jump-start (AI may lack runtime context).")
+            else:
+                print(f"    [DRIFT-AI] LLM unavailable or returned no result. Proceeding with memory jump-start Level {_memory_starting_level}.")
+        except Exception as e:
+            print(f"    [DRIFT-AI] Snapshot skipped: {e}")
+
+        # 3. SMART-START: Resource & Memory Insights
+        insights = _memory.get_image_insights(image)
+        if insights.get("verified_paths"):
+            print(f"    [MEMORY-INSIGHT] Pre-loading known writable paths: {insights['verified_paths']}")
+            for path in insights["verified_paths"]:
+                drift_patches.append({"type": "volume", "mountPath": path})
+
+        # ── INITIAL LEVEL: Memory → AI → KB (hard floor) ──────────────────────
+        # Priority order for starting level:
+        #   1. Memory suggests a level (set in Phase 0, possibly overridden by AI in Phase -1)
+        #   2. UC-08 resource baseline overrides for resource limit checks
+        #   3. Knowledge-base min_level is a hard floor that can only increase, never decrease.
+        #      (MongoDB/Postgres cannot start below a certain level regardless of what memory says.)
+        current_level = _memory_starting_level  # Use memory + AI consensus as starting point
+
+        if uc_id == "UC-08":
+            baseline = self._get_resource_baseline(image)
+            if baseline:
+                current_level = max(current_level, baseline["recommended_level"])
+                print(f"    [SMART-START] {image} UC-08 baseline: Level {current_level} ({ladder[current_level]['name']})")
+
+        # KB hard floor: if the image CANNOT work below a certain level, enforce it.
+        img_base_kb = image.split("/")[-1].split(":")[0].lower()
+        kb_info = self.IMAGE_KNOWLEDGE_BASE.get(img_base_kb, {})
+        kb_min_level = kb_info.get("min_level", 0)
+        if kb_min_level > current_level and kb_min_level < len(ladder):
+            print(f"    [KB-SKIP] {img_base_kb} requires min Level {kb_min_level} ({kb_info.get('min_level_reason', '')}). Enforcing hard floor.")
+            current_level = kb_min_level
+
+        if current_level > 0:
+            print(f"    [JUMP-START] Starting escalation at Level {current_level} (memory={_memory_starting_level}, kb_floor={kb_min_level}).")
+
+        # Pre-load memory patches into drift floor (they are sandbox-verified writable paths).
+        # AI Phase -1 may have already added to drift_patches; these are merged additively.
+        for p in _memory_preload_patches:
+            if p not in drift_patches:
+                drift_patches.append(p)
+        
+        # 4. ITERATIVE ESCALATION LOOP
+        total_levels = len(ladder)
+        llm_arch_attempts = 0 # Track architectural fix attempts per level
+        applied_profiles = set() # Track already-applied functional profiles to avoid infinite loops
+        surgical_attempted_at = set() # Track levels where surgical escalation was tried
+        self._probe_extended = False  # Reset probe-aware flag for this session
+        
+        # Safe defaults for exhaustion return
+        reason = "Exhausted all levels"
+        current_config = {}
+        details = []
+        logs = ""
+
+        while current_level < total_levels:
+            # ── DYNAMIC TIMEOUT CALCULATION ───────────────────────────────────
+            # Increase uc_timeout if image is a known slow-boot workload.
+            # Prometheus WAL replay: (18 * 10) + 15 = 195s total window.
+            uc_timeout = self._UC_TIMEOUTS.get(uc_id, (45, 5))[0]
+            for key, (delay, period, thresh) in self.PROBE_PROFILES.items():
+                if key in image.lower():
+                    uc_timeout = max(uc_timeout, (thresh * period) + 15)
+                    break
+
+            start_time_iter = time.time() # Used to track convergence speed per iteration
+            attempts += 1
+            # Sanitize pod name for Kubernetes (must be lowercase, no spaces/parens)
+            clean_name = re.sub(r'[^a-z0-9-]', '-', safe_pod_name.lower()).strip('-')
+            sandbox_pod_name = f"sb-{clean_name[:40]}-{str(uuid.uuid4())[:4]}"
+            
+            # Synthesize: Baseline + Sticky Drift + Surgical Session
+            # Session state REPLACES drift/baseline for specific fields
+            current_config = self._merge_configs(
+                self._merge_configs(ladder[current_level], drift_overrides),
+                session_overrides
+            )
+            # Combine patches: Drift is sticky, Session is replaceable
+            active_patches = drift_patches + session_patches
+
+            # ── NEGATIVE MEMORY SKIP ──────────────────────────────────────────
+            # If this capability combination is already known to fail, skip it.
+            # This improves convergence speed by not retrying useless configs.
+            trying_caps = current_config.get("add_caps", [])
+            if trying_caps and _memory.is_known_bad(uc_id, image, trying_caps):
+                print(f"    [MEMORY-SKIP] Skipping known-bad cap combo for {image}: {trying_caps}")
+                current_level += 1
+                continue
+            
+            self._live(f"[{uc_id}] Level {current_level}: Testing configuration...")
+
+            try:
+                # Build and deploy
+                sandbox_pod = self._build_sandbox_pod(original_pod, sandbox_pod_name, uc_id, current_config, patches=active_patches)
+
+                # \u2500\u2500 ADMISSION DRY-RUN GATE \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+                # Validate against cluster admission policies BEFORE creation.
+                # OPA / Kyverno / PSA rejections appear here as actionable errors
+                # instead of cryptic timeout failures after a full wait cycle.
+                admission_ok, admission_reason = self._validate_admission(sandbox_pod)
+                if not admission_ok:
+                    print(f"    [ADMISSION] Level {current_level} rejected by cluster policy: {admission_reason[:120]}")
+                    trial_log.append(f"Level {current_level} skipped: {admission_reason[:80]}")
+                    current_level += 1
+                    session_overrides = {}
+                    session_patches = []
+                    continue
+
+                self.v1.create_namespaced_pod(self.sandbox_ns, sandbox_pod)
+                time.sleep(2)  # Allow pod to register in K8s API before monitoring starts (avoids transient 404)
+                
+                healthy, reason, details = self.monitor_health(
+                    sandbox_pod_name, uc_id, current_config,
+                    pod_context=pod_context,
+                    security_profile=pod_fingerprint,
+                    live_cb=lambda msg: self._live(f"[{uc_id}] L{current_level} -- {msg}"),
+                    timeout=uc_timeout
+                )
+
+                if healthy:
+                    self._live_clear()
+                    print(f"    [PASS]  [{uc_id}] Level {current_level}: Stabilized with surgical permissions.")
+                    
+                    elapsed_to_ready = time.time() - start_time_iter
+                    # RECORD SUCCESS: Persist the fix to global memory
+                    _memory.record_success(
+                        uc_id=uc_id,
+                        image=image,
+                        error_reason=original_logs[:500] if 'original_logs' in locals() else reason,
+                        level_used=current_level,
+                        patches=active_patches,
+                        config=current_config,
+                        pod_fingerprint=pod_fingerprint
+                    )
+                    # NEW: Production Safety Gate
+                    if namespace.lower() in PROD_NAMESPACES:
+                        is_safe, violation_reason = self._validate_production_safety(current_config, namespace, image, active_patches)
+                        if not is_safe:
+                            print(f"    [BLOCK] [{uc_id}] Production safety violation: {violation_reason}")
+                            self.cleanup_sandbox(sandbox_pod_name)
+                            return SandboxResult(False, current_level, None, trial_log, attempts, f"PRODUCTION_SAFETY_VIOLATION: {violation_reason}", current_config, details, applied_patches=active_patches, compliance_report={"production_safe": False, "violations": violation_reason})
+
+                    _memory.record_success_context(image, elapsed_to_ready, active_patches)
+
+                    fix_yaml = self.generate_fix_yaml(sandbox_pod, uc_id, current_config, patches=active_patches)
+                    compliance = ComplianceGuard.check_compliance(uc_id, current_config)
+                    self.cleanup_sandbox(sandbox_pod_name)
+                    return SandboxResult(True, current_level, fix_yaml, trial_log, attempts, reason, current_config, details, applied_patches=active_patches, compliance_report=compliance)
+
+                # --- FAILURE: ANALYZE AND FIX ---
+                self._live_clear()
+                # Try to recover logs from details[] first (set by monitor_health at crash detection).
+                # This is essential for fast-failing pods where restart_count==0 and get_logs returns empty.
+                captured = next((d.split("__crash_logs__:", 1)[1] for d in details if d.startswith("__crash_logs__:")), None)
+                logs = captured if captured else self.get_logs(sandbox_pod_name)
+                print(f"    [FAIL]  [{uc_id}] Level {current_level} failed: {reason}")
+                print(f"    [DEBUG] Logs captured: {len(logs)} bytes | source: {'monitor_health' if captured else 'get_logs'}")
+                
+                # HARD STOP: Fatal Workload Invalidity
+                if "FATAL_WORKLOAD_INVALID" in reason:
+                    print(f"    [ABORT] [{uc_id}] Workload is fundamentally broken. Stopping remediation.")
+                    self.cleanup_sandbox(sandbox_pod_name)
+                    return SandboxResult(False, current_level, None, trial_log, attempts, reason, current_config, details)
+
+                # UC-08 SCOPE GUARD: If the failure is NOT resource-related, abort UC-08 immediately.
+                # CrashLoopBackOff/PermissionDenied/ConfigMissing are security or config issues —
+                # escalating resource limits will never fix them. Stop wasting time on this ladder.
+                if uc_id == "UC-08":
+                    oos_patterns = self.FAILURE_TO_TARGET_LEVEL.get("UC-08-OUT-OF-SCOPE", set())
+                    reason_upper = reason.upper().replace(" ", "").replace("-", "")
+                    if any(p.upper().replace("-", "").replace(" ", "") in reason_upper for p in oos_patterns):
+                        print(f"    [UC-08-OOS] Failure '{reason}' is OUT OF SCOPE for resource remediation. "
+                              f"This pod needs a security fix (UC-01/UC-05), not more CPU/memory. Aborting UC-08.")
+                        self.cleanup_sandbox(sandbox_pod_name)
+                        return SandboxResult(False, current_level, None, trial_log, attempts,
+                                             f"OUT_OF_SCOPE: {reason} — requires security fix, not resource escalation",
+                                             current_config, details)
+
+                self.cleanup_sandbox(sandbox_pod_name)
+
+                # ── NEGATIVE MEMORY: Record known-bad cap combinations ────────
+                # If this config had explicit capabilities, record it as a failure.
+                # Future scans for the same image will skip this combo.
+                tried_caps = list(current_config.get("add_caps", []) + [
+                    c for o in [drift_overrides, session_overrides]
+                    for c in o.get("add_caps", [])
+                ])
+                if tried_caps:
+                    _memory.record_failure(uc_id, image, tried_caps, reason)
+
+                # ── PROBE-AWARE REMEDIATION ───────────────────────────────────
+                # Before escalating privileges, check if this is a slow-start image
+                # where the timeout is caused by the app needing more startup time,
+                # NOT by a privilege issue. Increasing probe delays is always safer
+                # than adding capabilities.
+                SLOW_BOOT_IMAGES = {"postgres", "postgresql", "elasticsearch", "kafka",
+                                     "grafana", "jenkins", "sonarqube", "mongodb", "cassandra"}
+                img_base = image.split("/")[-1].split(":")[0].lower()
+                is_slow_boot = img_base in SLOW_BOOT_IMAGES
+                is_timeout_failure = "Timeout" in reason or "timeout" in reason.lower()
+
+                if is_timeout_failure and is_slow_boot and not self._probe_extended:
+                    self._probe_extended = True
+                    print(f"    [PROBE-AWARE] Slow-boot image detected. Extending probe grace before escalating...")
+                    # NOTE: startup_probe_delay/threshold/liveness_delay are intentionally NOT put
+                    # into session_overrides because _build_sandbox_pod/_inject_startup_probe
+                    # doesn't read them from config. Probe extension is applied via the
+                    # dynamic timeout in monitor_health (_get_dynamic_timeout) instead.
+                    trial_log.append(f"Level {current_level} retry: Probe grace extended for slow-boot image")
+                    continue
+
+                # If we detect a specific failure class, we apply the EXACT profile
+                # needed to solve it, bypassing ladder levels.
+                # NOTE: Profile caps are moved to drift_overrides (Sticky Floor) 
+                # because they are evidence-based requirements, not session guesses.
+                detected_profile = self._get_profiles_from_logs(logs)
+                if detected_profile and detected_profile["name"] not in applied_profiles:
+                    profile_name = detected_profile["name"]
+                    profile_caps = detected_profile["caps"]
+                    print(f"    [PROFILE-HIT] Detected {profile_name} failure. Synthesizing into drift floor...")
+                    
+                    if "add_caps" not in drift_overrides:
+                        drift_overrides["add_caps"] = []
+                    for cap in profile_caps:
+                        if cap not in drift_overrides["add_caps"]:
+                            drift_overrides["add_caps"].append(cap)
+                    
+                    applied_profiles.add(profile_name)
+                    # We try the current baseline + this specific surgical profile.
+                    if attempts < 15:
+                        trial_log.append(f"Level {current_level} retry: Profile synthesis applied ({profile_name})")
+                        continue
+
+                # Only attempt architectural (volume) fix for genuine filesystem errors.
+                # Generic "permission denied" could be port-bind or syscall — handled by capability escalation.
+                deep_diag = self._analyze_failure(
+                    logs=logs,
+                    uc_id=uc_id,
+                    pod_context=pod_context,
+                    security_profile=pod_fingerprint
+                )
+                is_rofs = any(x in logs.lower() for x in ["read-only", "erofs", "cannot create directory", "read only file system", "permission denied", "eacces", "operation not permitted"])
+                if is_rofs and llm_arch_attempts < 2:
+                    print(f"    [AI-FIX] Attempting architectural fix (ROFS/EACCES) at Level {current_level}...")
+                    patch = self._get_ai_patch(uc_id, current_config, reason, details, pod_context=pod_context, logs=logs, active_patches=active_patches)
+                    if patch:
+                        # REPLACEMENT Logic for session_patches: 
+                        # if suggesting same type/target, replace it to avoid graveyard.
+                        if patch.get("type") == "volume":
+                            session_patches = [p for p in session_patches if p.get("mountPath") != patch.get("mountPath")]
+                        elif patch.get("type") == "capability":
+                            session_patches = [p for p in session_patches if p.get("add") != patch.get("add")]
+                        
+                        session_patches.append(patch)
+                        llm_arch_attempts += 1
+                        trial_log.append(f"Level {current_level} retry: Architectural fix applied ({patch.get('type')})")
+                        continue 
+
+                # STAGE 2: Surgical Escalation
+                # NOTE: Skipped for UC-08 — resource-limit levels only change cpu/memory.
+                # Suggesting runAsUser/capabilities on a resource ladder is incorrect and
+                # was causing the AI to inject irrelevant security patches during UC-08 scans.
+                if uc_id != "UC-08" and current_level < total_levels - 1:
+                    if current_level not in surgical_attempted_at:
+                        print(f"    [AI-SURGICAL] Refining Level {current_level} -> {current_level+1}...")
+                        patches = self._get_surgical_escalation(
+                            logs=logs,
+                            current_config=current_config,
+                            next_level_config=ladder[current_level + 1],
+                            pod_yaml=(pod_context or {}).get("yaml", ""),
+                            active_patches=active_patches,
+                            uc_id=uc_id
+                        )
+                        if patches:
+                            print(f"    [AI-SURGICAL] Applied patches: {list(patches.keys())}")
+                            surgical_attempted_at.add(current_level)
+                            session_overrides = {k: v for k, v in patches.items() if k != "volume_mounts"}
+                            # Special handling for volume mounts in surgical patches
+                            if "volume_mounts" in patches:
+                                for vm in patches["volume_mounts"]:
+                                    patch_obj = {"type": "volume", **vm}
+                                    if patch_obj not in session_patches:
+                                        session_patches.append(patch_obj)
+                            trial_log.append(f"Level {current_level} retry: Surgical escalation applied from Level {current_level+1}")
+                            continue
+
+                # Default: Move to next level baseline
+                trial_log.append(f"Level {current_level} failed: {reason}")
+
+                # ── UNKNOWN CRASH ESCALATION ──────────────────────────────────
+                # If we've seen 3+ consecutive crashes where the LLM found no error
+                # pattern ("Healthy" diagnosis on a crashing pod), blindly walking
+                # the ladder won't help. Force a deep LLM diagnosis.
+                consecutive_healthy_crashes = sum(
+                    1 for entry in trial_log[-3:]
+                    if "failed" in entry and "Healthy" in reason
+                )
+                if consecutive_healthy_crashes >= 3 and pod_context:
+                    print(f"    [UNKNOWN-CRASH] 3 consecutive 'Healthy' diagnoses on crashing pod. Forcing deep LLM analysis...")
+                    try:
+                        deep_diag = _llm.diagnose({
+                            "logs": logs[:3000],
+                            "uc_id": uc_id,
+                            "image": image,
+                            "env_vars": pod_context.get("env_vars", []),
+                            "declared_ports": pod_context.get("ports", []),
+                            "security_profile": pod_fingerprint,
+                            "hint": "Pod is crashing but no obvious error is in logs. Diagnose why it cannot start as non-root."
+                        })
+                        if deep_diag and deep_diag.get("root_cause") not in (None, "HEALTHY", "UNKNOWN"):
+                            root_cause = deep_diag["root_cause"]
+                            print(f"    [UNKNOWN-CRASH] Deep diagnosis: {root_cause} — {deep_diag.get('human_readable', '')}")
+                            # Map the root cause to a concrete action
+                            if "PERMISSION" in root_cause or "OWNERSHIP" in root_cause:
+                                # Suggest a writable path patch for the data directory
+                                suggested_path = deep_diag.get("affected_path", "/tmp")
+                                session_patches.append({"type": "volume", "mountPath": suggested_path})
+                                print(f"    [UNKNOWN-CRASH] Injecting emptyDir for: {suggested_path}")
+                            elif "CAPABILITY" in root_cause:
+                                cap = deep_diag.get("required_capability", "DAC_OVERRIDE")
+                                drift_overrides.setdefault("add_caps", []).append(cap)
+                                print(f"    [UNKNOWN-CRASH] Injecting capability: {cap}")
+                    except Exception as uce:
+                        print(f"    [UNKNOWN-CRASH] Deep diagnosis failed: {uce}")
+
+                current_level += 1
+                llm_arch_attempts = 0
+                session_overrides = {}  # Reset surgical overrides when jumping to full baseline
+                session_patches = []    # Reset surgical patches when jumping to full baseline
+                # NOTE: surgical_attempted_at.discard(current_level - 1) was removed.
+                # After current_level += 1, discard(current_level - 1) discards the level
+                # we just left, which is a no-op since it was already there. The new
+                # current_level was never in the set. The set correctly gates surgical
+                # attempts per level with no extra cleanup needed.
+
+            except Exception as e:
+                print(f"    [ERROR] Sandbox loop crashed: {e}")
+                traceback.print_exc()
+                current_level += 1
+        
+        # EXHAUSTION: Post-mortem reflection
+        try:
+            print(f"    [AI-REFLECT] Ladder exhausted. Analyzing failure...")
+            reflection = _llm.reflect(
+                trial_log=trial_log,
+                uc_id=uc_id,
+                image=image,
+                last_logs=logs[:2000],
+                total_attempts=attempts
+            )
+            if reflection:
+                # /reflect returns 'root_cause_summary', not 'root_cause'
+                summary = reflection.get('root_cause_summary') or reflection.get('root_cause') or reflection.get('human_readable', 'No insight returned')
+                print(f"    [AI-REFLECT] Insight: {summary}")
+                rec = reflection.get('recommendation')
+                if rec:
+                    print(f"    [AI-REFLECT] Recommendation: {rec}")
+        except:
+            pass
+
+        return SandboxResult(False, current_level, None, trial_log, attempts, reason, current_config, details)
+
+    def _build_sandbox_pod(self, original_pod, sandbox_pod_name, uc_id, config, sa_name=None, patches=None):
+        # Reset per-build warning dedup set so each level gets its own clean warning slate
+        self._warned_caps_this_build = set()
+        new_spec = copy.deepcopy(original_pod.spec)
+        new_spec.node_name = None
+        if sa_name:
+            new_spec.service_account_name = sa_name
+        else:
+            # UC-08/01/05: Default to 'default' SA to avoid 'ServiceAccount not found' in sandbox namespace
+            new_spec.service_account_name = "default"
+
+        # ALWAYS apply security baseline for all UCs
+        # ── 0. DANGEROUS VOLUME SCRUBBING ─────────────────────────────────
+        # We aggressively strip hostPath mounts that provide access to 
+        # sensitive host areas (/root, /, /proc, etc) at ALL levels.
+        # This ensures the sandbox truly tests a hardened state.
+        removed_vol_names = set()
+        safe_volumes = []
+        # Exact-match paths that are ALWAYS dangerous.
+        _DANGEROUS_EXACT = {"/", "/var/run/docker.sock"}
+        # Prefix-match paths: any sub-path of these is also dangerous.
+        _DANGEROUS_PREFIXES = (
+            "/root", "/proc", "/sys", "/dev", "/etc",
+            "/etc/kubernetes",   # cluster credentials & PKI
+            "/etc/shadow",       # unix password hashes
+            "/etc/passwd",       # user database
+            "/etc/sudoers",      # sudo rules
+            "/run/containerd",   # container runtime socket
+            "/var/lib/kubelet",  # kubelet secrets/config
+            "/var/log",          # Host logs (Permission trap for non-root)
+        )
+
+        if new_spec.volumes:
+            for vol in new_spec.volumes:
+                if vol.host_path:
+                    p = vol.host_path.path
+                    is_dangerous = (
+                        p in _DANGEROUS_EXACT or
+                        any(p == dp or p.startswith(dp + "/") for dp in _DANGEROUS_PREFIXES)
+                    )
+                    if is_dangerous:
+                        print(f"    [SECURITY-SCRUB] Removing dangerous hostPath mount: {p}")
+                        removed_vol_names.add(vol.name)
+                    else:
+                        safe_volumes.append(vol)
+                elif vol.config_map:
+                    # Strip ConfigMap volumes that don't exist in the sandbox namespace.
+                    # Prometheus, Grafana, etc. reference config that only lives in prod/dev.
+                    # Keeping them causes ContainerCreating hangs (MountVolume.SetUp failed).
+                    # SAFETY: only strip on 404 (truly missing). Preserve on API errors
+                    # (transient network blips, permission issues) so we don't silently
+                    # drop a valid ConfigMap due to a momentary cluster hiccup.
+                    cm_name = vol.config_map.name if vol.config_map else None
+                    if cm_name:
+                        try:
+                            self.v1.read_namespaced_config_map(cm_name, self.sandbox_ns)
+                            safe_volumes.append(vol)  # exists in sandbox namespace, keep it
+                        except Exception as _cm_err:
+                            _cm_err_str = str(_cm_err).lower()
+                            if "not found" in _cm_err_str or "(404)" in _cm_err_str:
+                                print(f"    [SECURITY-SCRUB] Removing missing ConfigMap volume: {cm_name}")
+                                removed_vol_names.add(vol.name)
+                            else:
+                                # API error — keep the volume to avoid false-stripping
+                                print(f"    [SECURITY-SCRUB] API error checking ConfigMap '{cm_name}' — keeping: {_cm_err_str[:60]}")
+                                safe_volumes.append(vol)
+                    else:
+                        safe_volumes.append(vol)
+                elif vol.secret:
+                    # Same treatment for Secret volumes.
+                    # SAFETY: only strip on 404, not on transient API errors.
+                    secret_name = vol.secret.secret_name if vol.secret else None
+                    if secret_name:
+                        try:
+                            self.v1.read_namespaced_secret(secret_name, self.sandbox_ns)
+                            safe_volumes.append(vol)
+                        except Exception as _sec_err:
+                            _sec_err_str = str(_sec_err).lower()
+                            if "not found" in _sec_err_str or "(404)" in _sec_err_str:
+                                print(f"    [SECURITY-SCRUB] Removing missing Secret volume: {secret_name}")
+                                removed_vol_names.add(vol.name)
+                            else:
+                                print(f"    [SECURITY-SCRUB] API error checking Secret '{secret_name}' — keeping: {_sec_err_str[:60]}")
+                                safe_volumes.append(vol)
+                    else:
+                        safe_volumes.append(vol)
+                else:
+                    safe_volumes.append(vol)
+            new_spec.volumes = safe_volumes
+
+
+
+        # Remove corresponding volumeMounts from containers
+        for container in new_spec.containers:
+            if container.volume_mounts:
+                container.volume_mounts = [m for m in container.volume_mounts if m.name not in removed_vol_names]
+
+        if not new_spec.security_context:
+            new_spec.security_context = client.V1PodSecurityContext()
+
+        # ── COMMAND OVERRIDE STRIP ──────────────────────────────────────────
+        # Strip command/args in two cases:
+        #
+        # CASE A — Package manager (apt/yum/apk/pip) anywhere in the command.
+        #   Strip unconditionally, EVEN if the server binary appears at the end.
+        #   Reason: 'apt install' takes 80-150s. nginx never starts within the
+        #   90s test window. The image default ENTRYPOINT already runs the server.
+        #   e.g. "apt update && apt install curl && nginx -g 'daemon off;'"
+        #         → STRIPPED (apt blocks startup; image default ENTRYPOINT runs nginx)
+        #
+        # CASE B — Pure no-op with server NOT called (sleep / empty shell).
+        #   e.g. "sh -c 'sleep 3600'"  → STRIPPED
+        #   e.g. "sh -c 'nginx -g daemon off'"  → KEPT (no pkg mgr, server IS called)
+        #   e.g. "sh -c 'envsubst && nginx'"     → KEPT (no pkg mgr, server IS called)
+        _SERVER_BINARIES = {
+            "nginx": "nginx", "redis": "redis", "memcached": "memcached",
+            "apache2": "apache", "httpd": "httpd", "caddy": "caddy", "traefik": "traefik",
+        }
+        _PKG_MANAGERS = ("apt-get", "apt ", "yum ", "apk ", "pip ", "pip3 ",
+                         "dnf ", "brew ", "npm install", "yarn install")
+        for container in new_spec.containers:
+            if not container.command:
+                continue
+            img = (container.image or "").lower()
+            server_bin = next((b for k, b in _SERVER_BINARIES.items() if k in img), None)
+            if not server_bin:
+                continue  # not a recognised server image — never touch it
+            cmd_str = " ".join(container.command + (container.args or []))
+
+            # CASE A: package manager blocks startup — always strip
+            if any(pm in cmd_str for pm in _PKG_MANAGERS):
+                print(f"    [SECURITY-SCRUB] Stripping setup command on '{img}' "
+                      f"(package manager blocks '{server_bin}' startup) — restoring default entrypoint.")
+                container.command = None
+                container.args = None
+                continue
+
+            # CASE B: no package manager, server NOT called — pure no-op, strip it
+            if server_bin not in cmd_str.lower():
+                is_noop = all(
+                    t.strip() in ("", "sleep", "infinity", "3600", "86400", "&&", "||",
+                                  "sh", "bash", "-c", "/bin/sh", "/bin/bash")
+                    for t in cmd_str.replace(";", " ").split()
+                )
+                if is_noop:
+                    print(f"    [SECURITY-SCRUB] Stripping no-op command on '{img}' "
+                          f"(does not start '{server_bin}') — restoring default entrypoint.")
+                    container.command = None
+                    container.args = None
+
+        # ── GENERIC WRITABLE PATH INJECTION from IMAGE_KNOWLEDGE_BASE ────────
+        # Run for EACH container independently — sidecars may use different images
+        # with their own writable path requirements (e.g. postgres + alpine sidecar).
+        for container in new_spec.containers:
+            img = (container.image or "").lower()
+            kb_entry = next(
+                (entry for key, entry in self.IMAGE_KNOWLEDGE_BASE.items() if key in img),
+                None
+            )
+            if kb_entry:
+                for path in kb_entry["writable_paths"]:
+                    # Dedup check: skip if this path or a parent is already mounted
+                    is_already_mounted = False
+                    for m in (container.volume_mounts or []):
+                        if path == m.mount_path or path.startswith(m.mount_path.rstrip('/') + '/'):
+                            is_already_mounted = True
+                            break
+                    if is_already_mounted:
+                        continue
+
+                    # Use consistent naming for auto-injected volumes
+                    v_name = re.sub(r'[^a-z0-9-]', '-', path.strip('/').replace('/', '-')).lower()[:58]
+                    if not v_name: v_name = "root-vol"
+                    v_name = f"auto-{v_name}"
+
+                    if not any(v.name == v_name for v in (new_spec.volumes or [])):
+                        if not new_spec.volumes: new_spec.volumes = []
+                        new_spec.volumes.append(client.V1Volume(name=v_name, empty_dir=client.V1EmptyDirVolumeSource()))
+                    if not container.volume_mounts: container.volume_mounts = []
+                    container.volume_mounts.append(client.V1VolumeMount(name=v_name, mount_path=path))
+
+        # ── SECCOMP: RuntimeDefault ─────────────────────────────────────
+        # Limits available syscalls to ~300 most common ones without any
+        # custom policy file. Strongest universally-supported seccomp mode.
+        # Applied at pod level so all containers inherit it automatically.
+        if not new_spec.security_context.seccomp_profile:
+            new_spec.security_context.seccomp_profile = client.V1SeccompProfile(
+                type="RuntimeDefault"
+            )
+
+        if "fsGroup" in config:
+            new_spec.security_context.fs_group = config["fsGroup"]
+        if "runAsGroup" in config:
+            new_spec.security_context.run_as_group = config["runAsGroup"]
+            # KUBERNETES INVARIANT: runAsGroup at pod level requires runAsUser at pod level
+            if "runAsUser" in config and config["runAsUser"] is not None:
+                new_spec.security_context.run_as_user = config["runAsUser"]
+            elif new_spec.security_context.run_as_user is None:
+                new_spec.security_context.run_as_user = 1000  # safe default
+        if "supplementalGroups" in config:
+            new_spec.security_context.supplemental_groups = config["supplementalGroups"]
+
+        # ── SERVICE ACCOUNT TOKEN HARDENING ──────────────────────────────
+        # Default to False unless explicitly enabled by a higher ladder level
+        new_spec.automount_service_account_token = config.get("automountServiceAccountToken", False)
+
+        # Strip host-level access escalation (Enforce False baseline)
+        new_spec.host_pid     = config.get("hostPID", False)
+        new_spec.host_network  = config.get("hostNetwork", False)
+        new_spec.host_ipc      = config.get("hostIPC", False)
+
+        # Sanitize dnsPolicy: If hostNetwork is stripped, ClusterFirstWithHostNet becomes invalid
+        if not new_spec.host_network and new_spec.dns_policy == "ClusterFirstWithHostNet":
+            new_spec.dns_policy = "ClusterFirst"
+
+        for container in new_spec.containers:
+            # WIPE the drifted security context to ensure we start from the ladder's baseline.
+            container.security_context = client.V1SecurityContext()
+            
+            # SCRUB hostPort: If hostNetwork is stripped, retaining hostPort causes scheduling failures
+            if container.ports:
+                for port in container.ports:
+                    port.host_port = None
+
+            # ── PER-CONTAINER INTENT CLASSIFICATION ──────────────────────
+            # Determine what role this container plays before applying any
+            # privileges. This is the foundation of per-container least-privilege.
+            container_role = self._classify_container_intent(container)
+
+            if "privileged" in config:
+                container.security_context.privileged = config["privileged"]
+            if "runAsNonRoot" in config:
+                container.security_context.run_as_non_root = config["runAsNonRoot"]
+            else:
+                container.security_context.run_as_non_root = True
+
+            if "runAsUser" in config:
+                uid = config["runAsUser"]
+                if uid is None:
+                    # Level 10 (Image Default User): omit runAsUser so Kubernetes
+                    # defers to the image's built-in USER directive (e.g., UID 999 for postgres).
+                    container.security_context.run_as_user = None
+                else:
+                    container.security_context.run_as_user = uid
+            else:
+                # Safety catch: default to 1000 if the ladder level omitted the field.
+                container.security_context.run_as_user = 1000
+
+            # ── KUBERNETES INVARIANT: runAsNonRoot=True + runAsUser=0 is INVALID ──
+            # Enforce: UID 0 forces runAsNonRoot=False, UID None leaves it as-is.
+            if container.security_context.run_as_user == 0:
+                container.security_context.run_as_non_root = False
+            if "readOnlyRootFilesystem" in config:
+                container.security_context.read_only_root_filesystem = config["readOnlyRootFilesystem"]
+
+            # ── ALWAYS ENFORCE: allowPrivilegeEscalation ──────────────────
+            # Kubernetes Rule: If privileged=true, allowPrivilegeEscalation MUST be true.
+            if container.security_context.privileged:
+                container.security_context.allow_privilege_escalation = True
+            elif "allowPrivilegeEscalation" in config:
+                container.security_context.allow_privilege_escalation = config["allowPrivilegeEscalation"]
+            elif not config.get("privileged", False):
+                container.security_context.allow_privilege_escalation = False
+
+            # Capabilities
+            if "drop_caps" in config or "add_caps" in config:
+                if not container.security_context.capabilities:
+                    container.security_context.capabilities = client.V1Capabilities()
+                if "drop_caps" in config:
+                    container.security_context.capabilities.drop = config.get("drop_caps", [])
+                if "add_caps" in config:
+                    if not container.security_context.capabilities.add:
+                        container.security_context.capabilities.add = []
+                    for cap in config.get("add_caps", []):
+                        if cap in self.CAPABILITY_TIERS["DANGEROUS"]:
+                            # Deduplicate: only warn once per cap per _build_sandbox_pod call,
+                            # not once per container (which causes 3-6x duplicate lines).
+                            if not hasattr(self, '_warned_caps_this_build'):
+                                self._warned_caps_this_build = set()
+                            if cap not in self._warned_caps_this_build:
+                                print(f"    [POLICY-WARNING] {cap} detected. MANUAL APPROVAL REQUIRED for production.")
+                                self._warned_caps_this_build.add(cap)
+                        if cap not in container.security_context.capabilities.add:
+                            container.security_context.capabilities.add.append(cap)
+
+            # ── PER-CONTAINER PRIVILEGE CEILING (role-based least-privilege) ──
+            # After applying the pod-level config, enforce the container's role
+            # ceiling. This strips any caps that exceed the role's max privilege.
+            self._apply_container_ceiling(container, container_role, config)
+
+            # Image Swap
+            if "image_swap" in config:
+                for old_img, new_img in config["image_swap"].items():
+                    if old_img in container.image:
+                        container.image = new_img
+
+            # Tmpfs Mounts — volumes are pod-level (add once), mounts are per-container
+            if "tmpfs_mounts" in config:
+                if not new_spec.volumes:
+                    new_spec.volumes = []
+                if not container.volume_mounts:
+                    container.volume_mounts = []
+                for idx, path in enumerate(config["tmpfs_mounts"]):
+                    vol_name = f"tmpfs-{idx}"
+                    # Only add the volume spec once (it's pod-level, not per-container)
+                    if not any(v.name == vol_name for v in new_spec.volumes):
+                        new_spec.volumes.append(client.V1Volume(name=vol_name, empty_dir=client.V1EmptyDirVolumeSource()))
+                    if not any(m.mount_path == path for m in container.volume_mounts):
+                        container.volume_mounts.append(client.V1VolumeMount(name=vol_name, mount_path=path))
+
+            # Hostpath Mounts — same pattern: volumes added once, mounts per-container
+            if "hostpath_mounts" in config:
+                if not new_spec.volumes:
+                    new_spec.volumes = []
+                if not container.volume_mounts:
+                    container.volume_mounts = []
+                for idx, mount_info in enumerate(config["hostpath_mounts"]):
+                    vol_name = f"hostpath-ladder-{idx}"
+                    if not any(v.name == vol_name for v in new_spec.volumes):
+                        new_spec.volumes.append(client.V1Volume(
+                            name=vol_name,
+                            host_path=client.V1HostPathVolumeSource(path=mount_info["hostPath"])
+                        ))
+                    if not any(m.mount_path == mount_info["mountPath"] for m in container.volume_mounts):
+                        container.volume_mounts.append(client.V1VolumeMount(
+                            name=vol_name,
+                            mount_path=mount_info["mountPath"],
+                            read_only=mount_info.get("readOnly", False)
+                        ))
+
+
+
+        if uc_id in ["UC-08", "CONSOLIDATED"]:
+            if "lim" in config or "req" in config:
+                lim = dict(config.get("lim", {}))
+                req = dict(config.get("req", {}))
+
+                # CONSOLIDATED: apply a 25% headroom buffer
+                if uc_id == "CONSOLIDATED":
+                    import re as _re
+                    def _add_headroom(val, pct=1.25):
+                        if not val: return val
+                        m = _re.match(r"(\d+(?:\.\d+)?)(m|Mi|Gi|Ki|)?", str(val))
+                        if m: return f"{max(1, int(float(m.group(1)) * pct))}{m.group(2) or ''}"
+                        return val
+                    lim = {k: _add_headroom(v) for k, v in lim.items()}
+                    req = {k: _add_headroom(v) for k, v in req.items()}
+
+                for container in new_spec.containers:
+                    container.resources = client.V1ResourceRequirements(
+                        limits=lim, requests=req
+                    )
+
+        # --- TIER 1: ENHANCEMENTS (Readiness/Startup Probes) ---
+        for container in new_spec.containers:
+            # 1. Image Pull Policy: IfNotPresent to avoid rate limits
+            if not container.image_pull_policy or container.image_pull_policy == "Always":
+                container.image_pull_policy = "IfNotPresent"
+            
+            # 2. Readiness Probes: Auto-inject if container has ports
+            if container.ports and not container.readiness_probe:
+                self._inject_readiness_probe(container)
+            
+            # 3. Startup Probes: For slow-starting images (databases/java)
+            self._inject_startup_probe(container)
+        
+        if uc_id in ["UC-02", "CONSOLIDATED"]:
+            if "automountServiceAccountToken" in config:
+                new_spec.automount_service_account_token = config["automountServiceAccountToken"]
+
+        # --- APPLY LLM PATCHES ---
+        if patches:
+            for p in patches:
+                if p.get("type") == "volume":
+                    # Sanitize mountPath: emptyDir is always a directory.
+                    raw_path = p.get("mountPath") or p.get("mount_path", "/tmp")
+                    mount_path = self._sanitize_mount_path(raw_path)
+
+                    # ── SAFEGUARD 1: PVC CONFLICT GUARD ──────────────────────────────────
+                    # Never shadow an existing non-emptyDir volume with an emptyDir.
+                    # Production pods commonly mount PVCs, Secrets, ConfigMaps, or
+                    # projected service-account files. A parent/child overlap can hide
+                    # those files and make a "passing" sandbox manifest unsafe.
+                    protected_volume_conflict = False
+                    for c in new_spec.containers:
+                        for m in (c.volume_mounts or []):
+                            mounted_path = getattr(m, "mount_path", None)
+                            if not mounted_path:
+                                continue
+                            if mount_path.startswith(mounted_path) or mounted_path.startswith(mount_path):
+                                # Check if the backing volume is already a protected mount.
+                                backing_vol = next((v for v in (new_spec.volumes or []) if v.name == m.name), None)
+                                if backing_vol and not backing_vol.empty_dir:
+                                    vol_kind = "volume"
+                                    if backing_vol.persistent_volume_claim:
+                                        vol_kind = "PVC"
+                                    elif backing_vol.config_map:
+                                        vol_kind = "ConfigMap"
+                                    elif backing_vol.secret:
+                                        vol_kind = "Secret"
+                                    elif backing_vol.projected:
+                                        vol_kind = "projected volume"
+                                    protected_volume_conflict = True
+                                    break
+                        if protected_volume_conflict:
+                            break
+                    if protected_volume_conflict:
+                        continue
+
+                    # ── SAFE TO APPLY ─────────────────────────────────────────────────────
+                    # Sanitise name: Kubernetes volume names allow only alphanumeric and '-'
+                    raw_name = p.get("name", mount_path.replace("/", "-"))
+                    v_name = re.sub(r'[^a-z0-9-]', '-', raw_name.lower()).strip('-')[:63]
+                    
+                    # Ensure consistent naming with auto-volumes if they point to the same path
+                    auto_name = "auto-" + re.sub(r'[^a-z0-9-]', '-', mount_path.strip('/').replace('/', '-')).lower()[:58]
+                    
+                    if not any(v.name == v_name or v.name == auto_name for v in (new_spec.volumes or [])):
+                        if not new_spec.volumes: new_spec.volumes = []
+                        new_spec.volumes.append(client.V1Volume(name=v_name, empty_dir=client.V1EmptyDirVolumeSource()))
+                    else:
+                        # Use existing volume name if it was already created (e.g. by KB injection)
+                        existing_v = next((v for v in (new_spec.volumes or []) if v.name == v_name or v.name == auto_name), None)
+                        if existing_v:
+                            v_name = existing_v.name
+
+                    for c in new_spec.containers:
+                        if not c.volume_mounts: c.volume_mounts = []
+                        # Strict Dedup: check if path or PARENT of this path is already mounted
+                        is_redundant = False
+                        for m in c.volume_mounts:
+                            # 1. Exact match
+                            if m.mount_path == mount_path:
+                                is_redundant = True
+                                break
+                            # 2. Parent match (e.g. mounting /var/log when /var is already mounted)
+                            if mount_path.startswith(m.mount_path.rstrip('/') + '/'):
+                                is_redundant = True
+                                break
+                        
+                        if not is_redundant:
+                            c.volume_mounts.append(client.V1VolumeMount(name=v_name, mount_path=mount_path))
+
+                    # ── SAFEGUARD 2: DATABASE IMAGE DETECTION ────────────────────────────
+                    # For known database images, emptyDir on data paths is DANGEROUS.
+                    # These apps need persistent storage -- an emptyDir "fix" will make
+                    # the sandbox pass but silently wipe the DB on every pod restart.
+                    # We flag this as ADVISORY instead of auto-applying.
+                    _DB_IMAGES = {"postgres", "mysql", "mariadb", "mongodb", "mongo", "cassandra", "elasticsearch", "redis"}
+                    _DB_DATA_PATHS = {"/var/lib/postgresql", "/var/lib/mysql", "/var/lib/mongodb",
+                                      "/data/db", "/data", "/bitnami", "/var/lib/cassandra",
+                                      "/usr/share/elasticsearch/data"}
+                    _container_images = [c.image or "" for c in (new_spec.containers or [])]
+                    _is_db_image = any(db in img.lower() for db in _DB_IMAGES for img in _container_images)
+                    _is_db_data_path = any(mount_path.startswith(dp) for dp in _DB_DATA_PATHS)
+
+                    if _is_db_image and _is_db_data_path:
+                        # Allow transient emptyDir in sandbox so we can validate the security context.
+                        # The final advisory in the YAML output will note that a PVC is required.
+                        print(f"    [SAFEGUARD] Database Image '{mount_path}': allowing transient emptyDir for sandbox validation.")
+                        print(f"                [ADVISORY] Use a PersistentVolumeClaim for '{mount_path}' in production.")
+                        if not hasattr(self, '_remediation_advisories'):
+                            self._remediation_advisories = []
+                        self._remediation_advisories.append(
+                            f"Persistence Required: '{mount_path}' needs a PVC (transient emptyDir used in sandbox)")
+
+                    # ── SAFE TO APPLY ─────────────────────────────────────────────────────
+                    # Sanitise name: Kubernetes volume names allow only alphanumeric and '-'
+                    raw_name = p.get("name", mount_path.replace("/", "-"))
+                    v_name = re.sub(r'[^a-z0-9-]', '-', raw_name.lower()).strip('-')[:63]
+                    if not any(v.name == v_name for v in new_spec.volumes or []):
+                        if not new_spec.volumes: new_spec.volumes = []
+                        new_spec.volumes.append(client.V1Volume(name=v_name, empty_dir=client.V1EmptyDirVolumeSource()))
+                    for c in new_spec.containers:
+                        if not c.volume_mounts: c.volume_mounts = []
+                        # Also skip if a parent of this path is already mounted
+                        already_covered = any(
+                            mount_path.startswith(m.mount_path) for m in c.volume_mounts
+                        )
+                        if not already_covered:
+                            c.volume_mounts.append(client.V1VolumeMount(name=v_name, mount_path=mount_path))
+                elif p["type"] == "capability":
+                    cap = p.get("add", "").upper()
+                    # Guard against hallucinated capability names
+                    from tiny_llm_server import VALID_CAPABILITIES
+                    if cap not in VALID_CAPABILITIES:
+                        continue  # silently skip invalid caps
+                    for c in new_spec.containers:
+                        if not c.security_context: c.security_context = client.V1SecurityContext()
+                        if not c.security_context.capabilities: c.security_context.capabilities = client.V1Capabilities()
+                        if not c.security_context.capabilities.add: c.security_context.capabilities.add = []
+                        if cap not in c.security_context.capabilities.add:
+                            c.security_context.capabilities.add.append(cap)
+                elif p.get("type") == "env_var":
+                    key = p.get("name")
+                    val = p.get("value")
+                    if key and val:
+                        for c in new_spec.containers:
+                            if not c.env: c.env = []
+                            existing = next((e for e in c.env if e.name == key), None)
+                            if existing:
+                                existing.value = str(val)
+                            else:
+                                c.env.append(client.V1EnvVar(name=key, value=str(val)))
+
+        # ── FINAL STEP: ORPHAN VOLUME PURGE ──────────────────────────────────
+        # Any volume defined in spec.volumes that is NOT mounted by any 
+        # container is dead weight (bloat). We prune them now.
+        if new_spec.volumes:
+            active_mount_names = set()
+            for c in new_spec.containers:
+                if c.volume_mounts:
+                    for m in c.volume_mounts:
+                        active_mount_names.add(m.name)
+            
+            original_count = len(new_spec.volumes)
+            new_spec.volumes = [v for v in new_spec.volumes if v.name in active_mount_names]
+            # No print statement here to avoid polluting the terminal; 
+            # the clean YAML output is the proof.
+
+        return client.V1Pod(
+            metadata=client.V1ObjectMeta(
+                name=sandbox_pod_name,
+                namespace=self.sandbox_ns,
+                labels={"drift-test": "true", "app": sandbox_pod_name}
+            ),
+            spec=new_spec
+        )
+
+    def _merge_configs(self, base: Dict, overrides: Dict) -> Dict:
+        """Deep merge baseline config with surgical overrides.
+        REPLACEMENT MODEL: Overrides for specific fields replace the baseline value.
+        CAPABILITY SYNTHESIS: Capabilities are combined as a UNION set.
+        """
+        merged = copy.deepcopy(base)
+        for k, v in overrides.items():
+            if k == "add_caps":
+                # Combine capabilities into a unique set
+                base_caps = set(merged.get("add_caps", []))
+                ovr_caps = set(v)
+                merged["add_caps"] = list(base_caps.union(ovr_caps))
+            else:
+                merged[k] = v
+        return merged
+
+    def _get_profiles_from_logs(self, logs: str) -> Optional[Dict]:
+        """Map logs to a functional capability profile."""
+        logs_lower = logs.lower()
+        for pattern, profile_key in self.FAILURE_TO_PROFILE.items():
+            if pattern in logs_lower:
+                profile = self.CAPABILITY_PROFILES.get(profile_key)
+                if profile:
+                    return {"name": profile_key, "caps": profile["caps"]}
+        return None
+
+    def _get_surgical_escalation(self, logs: str, current_config: Dict,
+                                next_level_config: Dict, pod_yaml: str,
+                                active_patches: list = None, uc_id: str = "") -> Dict:
+        """Call AI to pick specific fields from the next level."""
+        try:
+            payload = {
+                "logs": logs[:1500],
+                "current_config": current_config,
+                "next_level_config": next_level_config,
+                "pod_yaml": pod_yaml,
+                "uc_id": uc_id,  # UC-context so the AI knows which field types are valid
+            }
+            resp = _llm.analyze_ladder_level(payload)
+            # Circuit breaker/None guard: if circuit is open, resp will be None.
+            return (resp or {}).get("surgical_patches", {})
+        except Exception as e:
+            print(f"    [AI-SURGICAL] Error: {e}")
+            return {}
+
+    def _get_ai_patch(self, uc_id: str, config: dict, reason: str,
+                      details: list, pod_context: dict = None,
+                      active_patches: list = None, logs: str = "") -> Optional[dict]:
+        """
+        Phase 0 Architectural Gate: ask the LLM for a single volume/capability patch.
+        """
+        active_patches = active_patches or []
+        logs_lower = (logs or "").lower()
+
+        # ── 1. LLM PATH ──────────────────────────────────────────────────────
+        try:
+            _payload = {
+                "logs": logs,
+                "uc_id": uc_id,
+                "error_reason": reason,
+                "active_patches": active_patches,
+                "image": (pod_context or {}).get("images", ["unknown"])[0],
+                "declared_ports": (pod_context or {}).get("ports", []),
+                "env_vars": (pod_context or {}).get("env_vars", []),
+                "pod_yaml": (pod_context or {}).get("yaml", ""),
+                "current_level_name": config.get("name", ""),
+                "current_level_config": {k: v for k, v in config.items() if k != "name"},
+                "arch_mode": True,
+            }
+            resp = _llm.suggest(_payload)
+            if resp:
+                patches = resp.get("patches", [])
+                for p in patches:
+                    if p.get("type") != "jump" and p not in active_patches:
+                        print(f"    [AI-ARCH] LLM architectural patch: {p}")
+                        return p
+        except Exception as _e:
+            print(f"    [AI-ARCH] LLM unavailable ({_e}), using heuristic fallback.")
+
+        # ── 2a. REGEX PATH EXTRACTOR (highest precision) ─────────────────────
+        if logs_lower:
+            _path_patterns = [
+                r"cannot (?:create|open|write to|make) (?:directory\s+)?['\"]?(/[\w/._-]+)['\"]?",
+                r"(?:read.only|permission denied|erofs)[^:]*:\s*['\"]?(/[\w/._-]+)['\"]?",
+                r"['\"]?(/[\w/._-]+)['\"]?:?\s*(?:read.only file system|permission denied|erofs|no such file)",
+            ]
+            for pattern in _path_patterns:
+                m = re.search(pattern, logs_lower, re.IGNORECASE)
+                if m:
+                    raw_path = m.group(1).rstrip("/") or "/"
+                    mount_path = self._sanitize_mount_path(raw_path)
+                    if mount_path and mount_path != "/":
+                        patch = {"type": "volume", "mountPath": mount_path}
+                        if patch not in active_patches:
+                            print(f"    [AI-ARCH] Log-extracted path patch: emptyDir -> {mount_path}")
+                            return patch
+                        else:
+                            parent = "/".join(mount_path.rstrip("/").split("/")[:-1]) or "/tmp"
+                            parent_patch = {"type": "volume", "mountPath": parent}
+                            if parent_patch not in active_patches and parent != "/":
+                                print(f"    [AI-ARCH] Parent-escalation patch: emptyDir -> {parent}")
+                                return parent_patch
+
+        # ── 2b. KEYWORD HEURISTIC FALLBACK ───────────────────────────────────
+        reason_upper = reason.upper().replace("-", " ").replace("_", " ")
+        combined = reason_upper + " " + logs_lower.upper()
+
+        _PATH_HEURISTICS = [
+            ("/app",         ["/app"]),
+            ("/app/.cache",  ["/app/.cache", "/app/cache", "app cache", ".cache"]),
+            ("/app/logs",    ["/app/logs", "/app/log"]),
+            ("/app/tmp",     ["/app/tmp"]),
+            ("/var/log",     ["/var/log", "var log"]),
+            ("/var/run",     ["/var/run", "var run"]),
+            ("/var/cache",   ["/var/cache", "var cache"]),
+            ("/tmp",         ["filesystem readonly", "erofs", "read only file", "cannot create"]),
+        ]
+        for path, keywords in _PATH_HEURISTICS:
+            if any(k in combined for k in keywords):
+                patch = {"type": "volume", "mountPath": path}
+                if patch not in active_patches:
+                    print(f"    [AI-ARCH] Keyword-based path patch: emptyDir -> {path}")
+                    return patch
+
+        # ── 2c. BLIND FALLBACK (Last Resort for ROFS) ────────────────────────
+        if "FILESYSTEM_READONLY" in reason_upper or "READ ONLY" in logs_lower.upper():
+            # If we know it's ROFS but can't find the path, try /tmp as the most likely culprit
+            fallback_path = "/tmp"
+            patch = {"type": "volume", "mountPath": fallback_path}
+            if patch not in active_patches:
+                print(f"    [AI-ARCH] Blind ROFS fallback: emptyDir -> {fallback_path}")
+                return patch
+
+        print(f"    [AI-ARCH] No architectural patch found for reason: '{reason}'")
+        return None
+
+
+    def _sanitize_mount_path(self, path: str) -> str:
+        import os
+        file_indicators = [".pid", ".sock", ".conf", ".log", ".json", ".yaml", ".key", ".crt", ".pem"]
+        if any(path.endswith(ext) for ext in file_indicators) or "." in os.path.basename(path):
+            parent = os.path.dirname(path)
+            return parent if parent and parent != "/" else "/tmp"
+        return path
+
+    def _setup_sandbox_rbac(self, sandbox_pod_name, config):
+        if "rules" not in config:
+            return None
+
+        sa_name = f"sa-{sandbox_pod_name}"
+        role_name = f"role-{sandbox_pod_name}"
+        
+        self.v1.create_namespaced_service_account(
+            self.sandbox_ns, 
+            client.V1ServiceAccount(metadata=client.V1ObjectMeta(name=sa_name))
+        )
+        
+        rules = []
+        for r in config["rules"]:
+            rules.append(client.V1PolicyRule(
+                api_groups=r.get("apiGroups"),
+                resources=r.get("resources"),
+                verbs=r.get("verbs")
+            ))
+        role = client.V1Role(metadata=client.V1ObjectMeta(name=role_name), rules=rules)
+        self.rbac_v1.create_namespaced_role(self.sandbox_ns, role)
+        
+        binding = client.V1RoleBinding(
+            metadata=client.V1ObjectMeta(name=f"rb-{sandbox_pod_name}"),
+            subjects=[client.RbacV1Subject(kind="ServiceAccount", name=sa_name, namespace=self.sandbox_ns)],
+            role_ref=client.V1RoleRef(kind="Role", name=role_name, api_group="rbac.authorization.k8s.io")
+        )
+        self.rbac_v1.create_namespaced_role_binding(self.sandbox_ns, binding)
+        return sa_name
+
+    def _setup_sandbox_network_policy(self, sandbox_pod_name, config):
+        if config.get("cilium"):
+            cnp = {
+                "apiVersion": "cilium.io/v2",
+                "kind": "CiliumNetworkPolicy",
+                "metadata": {"name": f"cnp-{sandbox_pod_name}"},
+                "spec": {
+                    "endpointSelector": {"matchLabels": {"app": sandbox_pod_name}},
+                    **config.get("spec", {})
+                }
+            }
+            try:
+                self.custom_api.create_namespaced_custom_object(
+                    group="cilium.io", version="v2", namespace=self.sandbox_ns,
+                    plural="ciliumnetworkpolicies", body=cnp
+                )
+                return
+            except Exception as e:
+                print(f"Error creating CiliumNetworkPolicy: {e}")
+                return
+
+        policy = client.V1NetworkPolicy(
+            metadata=client.V1ObjectMeta(name=f"np-{sandbox_pod_name}"),
+            spec=client.V1NetworkPolicySpec(
+                pod_selector=client.V1LabelSelector(match_labels={"app": sandbox_pod_name}),
+                policy_types=config.get("policyTypes", []),
+                ingress=self._build_np_peers(config.get("ingress"), "ingress"),
+                egress=self._build_np_peers(config.get("egress"), "egress")
+            )
+        )
+        try:
+            self.net_v1.create_namespaced_network_policy(self.sandbox_ns, policy)
+        except Exception as e:
+            print(f"Error creating NetworkPolicy: {e}")
+
+    def _build_np_peers(self, peer_config, rule_type="egress"):
+        if not peer_config:
+            return None
+            
+        rules = []
+        for peer in peer_config:
+            if not peer:
+                if rule_type == "egress":
+                    rules.append(client.V1NetworkPolicyEgressRule())
+                else:
+                    rules.append(client.V1NetworkPolicyIngressRule())
+                continue
+                
+            ports = []
+            if "ports" in peer:
+                for p in peer["ports"]:
+                    ports.append(client.V1NetworkPolicyPort(
+                        port=p.get("port"), 
+                        protocol=p.get("protocol")
+                    ))
+                    
+            peers_list = []
+            target_key = "to" if rule_type == "egress" else "from"
+            if target_key in peer:
+                for t in peer[target_key]:
+                    peer_obj = client.V1NetworkPolicyPeer()
+                    if "podSelector" in t:
+                        peer_obj.pod_selector = client.V1LabelSelector(match_labels=t["podSelector"].get("matchLabels"))
+                    if "namespaceSelector" in t:
+                        peer_obj.namespace_selector = client.V1LabelSelector(match_labels=t["namespaceSelector"].get("matchLabels"))
+                    if "ipBlock" in t:
+                        peer_obj.ip_block = client.V1IPBlock(cidr=t["ipBlock"].get("cidr"))
+                    peers_list.append(peer_obj)
+            
+            if rule_type == "egress":
+                rules.append(client.V1NetworkPolicyEgressRule(ports=ports or None, to=peers_list or None))
+            else:
+                rules.append(client.V1NetworkPolicyIngressRule(ports=ports or None, from_=peers_list or None))
+                
+        return rules
+
+    _UC_TIMEOUTS = {
+        # (timeout_seconds, stabilization_window_seconds)
+        # UC-01/05: nginx/server startup after command strip is ~2-3s.
+        # 45s gives ample margin even for slow image pulls on first run.
+        # Heuristic adjustment in monitor_health will boost this for DBs.
+        "UC-01": (45, 10),
+        "UC-02": (60,  5),
+        "UC-03": (60,  5),
+        "UC-05": (45, 10),
+        "UC-08": (120, 15),
+    }
+
+    def _get_dynamic_timeout(self, pod_context: Dict, base_timeout: int) -> int:
+        """Heuristically determine if a workload needs more time based on its image."""
+        if not pod_context or not pod_context.get("images"):
+            return base_timeout
+            
+        heavy_keywords = ["postgres", "mysql", "mongo", "database", "sql", "elastic", "kafka", "rabbitmq", "java", "oracle"]
+        images = [img.lower() for img in pod_context["images"]]
+        
+        if any(kw in img for kw in heavy_keywords for img in images):
+            # Databases/Heavy runtimes get more headroom
+            return max(base_timeout, 90)
+        
+        # Respect the base_timeout provided by the orchestrator
+        return base_timeout
+
+    def monitor_health(self, pod_name, uc_id, config, timeout=None, pod_context=None,
+                       security_profile=None, live_cb=None) -> Tuple[bool, str, List[str]]:
+        start_time = time.time()
+        
+        # 1. Start with the Use Case default (e.g. 45s for UC-01)
+        base_timeout, stabilization_window = self._UC_TIMEOUTS.get(uc_id, (45, 5))
+        
+        # 2. If a specific timeout was passed (e.g. 195s for Prometheus), use the MAX
+        if timeout is not None:  # explicit None check — timeout=0 is falsy but valid
+            uc_timeout = max(base_timeout, timeout)
+        else:
+            uc_timeout = base_timeout
+
+        # 3. Apply final dynamic adjustment based on image metadata
+        timeout = self._get_dynamic_timeout(pod_context, uc_timeout)
+        
+        details = []
+
+        while time.time() - start_time < timeout:
+            try:
+                pod = self.v1.read_namespaced_pod(pod_name, self.sandbox_ns)
+                phase = pod.status.phase
+                elapsed = time.time() - start_time
+
+                if live_cb:
+                    live_cb(f"{phase} ({elapsed:.0f}s / {uc_timeout}s)")
+
+                if phase in ["Running", "Succeeded", "Pending"]:
+                    statuses = pod.status.container_statuses or []
+
+                    # ── CONTAINERCREATING / FAILEDMOUNT FAST-FAIL ─────────────────
+                    # A pod stuck in ContainerCreating (e.g. missing ConfigMap/Secret)
+                    # has NO container_statuses yet, so the normal crash-detection loop
+                    # below never fires. Without this block it burns the full timeout
+                    # (90-195s) before failing. Check pod events immediately instead.
+                    if not statuses and phase == "Pending":
+                        events = self.get_pod_events(pod_name, self.sandbox_ns)
+                        event_text = " ".join(events).lower()
+                        if "failedmount" in event_text or "unable to mount" in event_text or "mountvolume" in event_text:
+                            details.append(f"  [EVENTS] Volume mount failure during ContainerCreating: {'; '.join(events[:3])}")
+                            return False, "FailedMount: Volume not available in sandbox (ConfigMap/Secret/PVC missing)", details
+                        if "failedscheduling" in event_text or "insufficient" in event_text:
+                            details.append(f"  [EVENTS] Scheduling failure: {'; '.join(events[:3])}")
+                            return False, "FailedScheduling: Insufficient node resources", details
+                        time.sleep(1)
+                        continue
+
+                    if not statuses:
+                        time.sleep(1)
+                        continue
+
+                    # ── PENDING-PHASE CRASH DETECTION ────────────────────────────
+                    # If we are in Pending, but containers are already crashing or
+                    # have config errors, we must FAIL immediately.
+                    # CRITICAL: fetch logs HERE before returning, while the pod still exists.
+                    # The caller's get_logs() will return empty if restart_count==0 at that point.
+                    for c in statuses:
+                        if c.state.waiting:
+                            wait_reason = c.state.waiting.reason
+                            if wait_reason in ["CrashLoopBackOff", "CreateContainerConfigError", "InvalidImageName", "ErrImagePull", "ImagePullBackOff"]:
+                                try:
+                                    captured_logs = self.v1.read_namespaced_pod_log(
+                                        pod_name, self.sandbox_ns, tail_lines=100, previous=False
+                                    )
+                                except Exception:
+                                    captured_logs = ""
+                                if not captured_logs:
+                                    try:
+                                        captured_logs = self.v1.read_namespaced_pod_log(
+                                            pod_name, self.sandbox_ns, tail_lines=100, previous=True
+                                        )
+                                    except Exception:
+                                        captured_logs = ""
+                                details.append(f"__crash_logs__:{captured_logs}")
+                                return False, f"Startup Failure: {wait_reason}", details
+
+                    if phase == "Pending":
+                        time.sleep(1)
+                        continue
+
+                    if phase == "Succeeded":
+                        if all(c.state.terminated and c.state.terminated.exit_code == 0 for c in statuses):
+                            probe_msg = "Healthy (Completed Succeeded)"
+                            details.append("Phase: Pod completed successfully with exit code 0")
+                            return True, probe_msg, details
+                        else:
+                            return False, "Pod failed after completion (Non-zero exit code)", details
+
+                    for c in statuses:
+                        if c.restart_count > (1 if elapsed < stabilization_window else 0):
+                            reason = c.last_state.terminated.reason if c.last_state.terminated else "Crash"
+                            # ── EXIT-CODE INTELLIGENCE ──────────────────────────────
+                            # Exit codes carry structured failure semantics that are
+                            # richer than log-text analysis alone.
+                            _exit_code = None
+                            if c.last_state.terminated:
+                                _exit_code = c.last_state.terminated.exit_code
+                            _EXIT_CODE_SIGNALS = {
+                                137: ("OOM_KILLED",      "Container killed by OOM — increase memory limits (UC-08)"),
+                                139: ("SEGFAULT",        "Segmentation fault — possible seccomp syscall denial or app bug"),
+                                126: ("EXEC_PERMISSION", "Permission denied executing binary — check filesystem caps or readOnlyRootFilesystem"),
+                                127: ("BINARY_MISSING",  "Binary not found — image entrypoint path wrong or missing dependency"),
+                                143: ("GRACEFUL_TERM",   "SIGTERM received — pod was intentionally terminated, not a security failure"),
+                                132: ("ILLEGAL_INSTR",   "Illegal instruction — seccomp may be blocking a required syscall"),
+                                134: ("SIGABRT",         "Process aborted (SIGABRT) — check for seccomp denials or assertion failures"),
+                                1:   ("APP_ERROR",       "Generic application error — check container logs for details"),
+                            }
+                            if _exit_code in _EXIT_CODE_SIGNALS:
+                                _ec_label, _ec_msg = _EXIT_CODE_SIGNALS[_exit_code]
+                                details.append(f"  [EXIT-CODE] {_exit_code} → {_ec_label}: {_ec_msg}")
+                                if _exit_code == 137 or reason == "OOMKilled":
+                                    return False, f"OOMKilled (exit=137): Insufficient Memory — increase limits (UC-08)", details
+                                if _exit_code == 143:
+                                    # SIGTERM is not a security failure — do not escalate privileges
+                                    details.append("  [EXIT-CODE] Treating SIGTERM as transient — not escalating privileges")
+                                    time.sleep(3)
+                                    break
+                            elif reason == "OOMKilled":
+                                return False, "OOMKilled (Insufficient Memory)", details
+                            
+                            logs = self.get_logs(pod_name).lower()
+
+                            # ── TRANSIENT FAILURE GATE ──────────────────────────────
+                            # Don't immediately escalate privileges on the first restart.
+                            # Transient races (dependency not ready, slow-boot timing) look
+                            # exactly like privilege failures at restart_count == 1.
+                            if self._is_transient_failure(
+                                reason=f"CrashLoopBackOff - restarts: {c.restart_count}",
+                                logs=logs, restart_count=c.restart_count,
+                                image=(pod_context or {}).get("images", [""])[0] if pod_context else ""
+                            ):
+                                details.append(f"  [TRANSIENT] Restart {c.restart_count} looks like timing/dependency — waiting for stabilization")
+                                time.sleep(3)
+                                break  # re-enter the outer while loop
+
+                            # ── EVENT-DRIVEN DIAGNOSIS ────────────────────────────
+                            # Kubernetes events are often the real source of truth for
+                            # failures that never appear in container logs (storage issues,
+                            # scheduling failures, sandbox creation errors, hook failures).
+                            events = self.get_pod_events(pod_name, self.sandbox_ns)
+                            event_text = " ".join(events).lower()
+                            if events:
+                                details.append(f"  [EVENTS] K8s events: {'; '.join(events[:3])}")
+                            # Volume/storage failures
+                            if "failedmount" in event_text or "unable to mount" in event_text or "attachvolume" in event_text:
+                                return False, "FailedMount: PVC/Secret/ConfigMap not available or attach failed", details
+                            # Scheduling failures
+                            if "insufficient" in event_text or "failedscheduling" in event_text:
+                                return False, "FailedScheduling: Insufficient node resources or scheduling constraint", details
+                            # Network/CNI failures
+                            if "networknotready" in event_text or "cni" in event_text or "failedcreatepodsandbox" in event_text:
+                                return False, "CNI/NetworkNotReady: Node network attach or sandbox creation failed", details
+                            # OOM killed by kubelet (appears in events before logs)
+                            if "oomkilling" in event_text or "memory cgroup" in event_text:
+                                return False, "OOMKilled: Container exceeded memory limit — increase memory (UC-08)", details
+                            # Back-off / image pull failures
+                            if "back-off" in event_text and "pull" in event_text:
+                                return False, "ImagePullBackOff: Cannot pull container image", details
+                            # Post-start hook failures (exec, httpGet)
+                            if "failedpoststarth" in event_text or "post start hook" in event_text:
+                                return False, "FailedPostStartHook: Lifecycle postStart hook failed — check exec permissions", details
+                            # Unhealthy probe failures
+                            if "unhealthy" in event_text and "probe" in event_text:
+                                return False, "ProbeUnhealthy: Liveness/Readiness probe failed — check port or command", details
+
+                            diag = self._classify_failure(logs)
+                            if diag == "UNKNOWN_CRASH":
+                                # Fallback to LLM if heuristics fail
+                                _, diag = self._analyze_failure(logs, uc_id=uc_id, pod_context=pod_context)
+                            
+                            return False, f"CrashLoopBackOff ({diag} - restarts: {c.restart_count})", details
+                        
+                        if c.state.waiting and c.state.waiting.reason in ["CrashLoopBackOff", "Error", "CreateContainerConfigError", "CreateContainerError"]:
+                            if not (elapsed < stabilization_window and c.restart_count <= 1):
+                                logs = self.get_logs(pod_name).lower()
+                                ok, diag = self._analyze_failure(logs, uc_id=uc_id, pod_context=pod_context)
+                                if not ok:
+                                    return False, f"Waiting Error: {diag}", details
+                                return False, f"Waiting Error: {c.state.waiting.reason}", details
+
+                        # NEW: Detect 'Running but Not Ready' hang (often Readiness Probe failure)
+                        if c.state.running and not c.ready:
+                            if elapsed > stabilization_window + 10: # Give it some extra time to pass probes
+                                logs = self.get_logs(pod_name).lower()
+                                _, diag = self._analyze_failure(logs, uc_id=uc_id, pod_context=pod_context)
+                                if diag != "Healthy":
+                                    return False, f"Unready Running: {diag}", details
+                                # Logs are clean but probe is still failing — likely port-bind or network issue
+                                # Don't burn the rest of the timeout; fail fast with actionable message.
+                                return False, "Unready Running: Readiness probe failing — likely port unavailable (NET_BIND_SERVICE?) or no listener on probe port", details
+
+                    if all(c.ready for c in statuses):
+                        # --- VALIDATION LAYER BEFORE PASS ---
+                        # 1. Survival window: Ensure no immediate crashes after readiness
+                        time.sleep(stabilization_window)
+                        
+                        # 2. Log Scan: Check for hidden fatal errors (e.g. Permission Denied that doesn't kill the PID)
+                        # We require 'ERROR' or 'FATAL' prefix to avoid false positives from informational probes.
+                        logs = self.get_logs(pod_name)
+                        logs_upper = logs.upper()
+                        fatal_patterns = ["permission denied", "segmentation fault", "oomkilled", "address already in use"]
+                        for pattern in fatal_patterns:
+                            if pattern.upper() in logs_upper:
+                                if any(x in logs_upper for x in ["ERROR", "FATAL", "CRITICAL", "EMERGENCY"]):
+                                    return False, f"VALIDATION_FAILED ({pattern.upper()})", details
+                        
+                        # 3. Stability Check: No restarts allowed during stabilization
+                        pod = self.v1.read_namespaced_pod(pod_name, self.sandbox_ns)
+                        for c in (pod.status.container_statuses or []):
+                            if c.restart_count > 0:
+                                return False, f"STABILITY_FAILED (Restart detected: {c.restart_count})", details
+
+                        healthy, diag, probe_details = self._run_advanced_health_check(pod, uc_id, config)
+                        details.extend(probe_details)
+                        if not healthy:
+                            return False, f"Functional Failure: {diag}", details
+
+                        return True, "Healthy & Validated", details
+                    
+                elif phase in ["Failed", "Unknown"]:
+                    return False, f"Pod phase: {phase}", details
+                elif phase == "Pending":
+                    statuses = pod.status.container_statuses or []
+                    for c in statuses:
+                        if c.state.waiting and c.state.waiting.reason in ["ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError"]:
+                            return False, f"Startup Error: {c.state.waiting.reason}", details
+
+                time.sleep(1)
+            except Exception as e:
+                # BUG-10 FIX: log and handle specific API errors instead of silently passing
+                err_str = str(e).lower()
+                if "not found" in err_str or "(404)" in err_str:
+                    return False, f"Pod was deleted or not found: {e}", details
+                time.sleep(1)
+        return False, f"Timeout ({timeout}s)", details
+
+    def _extract_pod_context(self, pod: client.V1Pod) -> Dict[str, Any]:
+        context: Dict[str, Any] = {"images": [], "ports": [], "env_vars": []}
+        for c in (pod.spec.containers or []):
+            if c.image:
+                context["images"].append(c.image)
+            if c.ports:
+                for p in c.ports:
+                    context["ports"].append(p.container_port)
+            if c.env:
+                for e in c.env:
+                    if e.value:
+                        context["env_vars"].append(f"{e.name}={e.value}")
+        
+        try:
+            context["yaml"] = yaml.dump(client.ApiClient().sanitize_for_serialization(pod), default_flow_style=False)
+        except Exception:
+            context["yaml"] = ""
+            
+        return context
+
+    def _run_advanced_health_check(self, pod: client.V1Pod, uc_id: str, config: Dict[str, Any]) -> Tuple[bool, str, List[str]]:
+        pod_name = pod.metadata.name
+        details = []
+        
+        target_ports = []
+        for c in pod.spec.containers:
+            if c.ports:
+                for p in c.ports:
+                    target_ports.append(p.container_port)
+        
+        probe_msg = "Healthy"
+        logs = self.get_logs(pod_name).lower()
+        image_name = ""
+        for c in (pod.spec.containers or []):
+            if c.image:
+                image_name = c.image.lower()
+                break
+
+        startup_keywords = [
+            "start", "listen", "ready", "accept", "serving",
+            "running", "started", "initialized", "bound",
+            "worker", "server", "http", "port",
+            "ok", "done", "success", "alive", "healthy", "up",
+        ]
+        if "nginx"    in image_name: startup_keywords += ["nginx/", "configuration file"]
+        if "redis"    in image_name: startup_keywords += ["ready to accept connections", "server initialized"]
+        if "python"   in image_name: startup_keywords += ["http.server", "serving http"]
+        if "node"     in image_name: startup_keywords += ["listening on", "express", "node"]
+        if "memcache" in image_name: startup_keywords += ["server listening", "memcache"]
+        if "busybox"  in image_name or "alpine" in image_name: startup_keywords += ["sh", "sleep"]
+
+        if target_ports:
+            if any(kw in logs for kw in startup_keywords):
+                probe_msg = "Healthy (Log Heartbeat)"
+                details.append("Log Check: Application signaled successful startup in logs")
+            elif not logs.strip():
+                probe_msg = "Healthy (Running, no logs yet)"
+                details.append("Log Check: Pod Running+Ready, startup logs pending")
+            else:
+                return False, "No active ports or startup logs detected", details
+        else:
+            if any(kw in logs for kw in startup_keywords):
+                probe_msg = "Healthy (Log Heartbeat)"
+                details.append("Log Check: Application signaled successful startup in logs")
+            elif not logs.strip():
+                probe_msg = "Healthy (Running, no logs yet)"
+                details.append("Log Check: Pod Running+Ready, startup logs pending")
+            else:
+                probe_msg = "Healthy (Custom startup log)"
+                details.append("Log Check: Custom startup message detected -- deferring to failure analysis")
+
+        if uc_id == "UC-03":
+            try:
+                check_cmd = "curl -m 2 -sk https://kubernetes.default/api"
+                resp = stream(self.v1.connect_get_namespaced_pod_exec,
+                             pod_name, self.sandbox_ns,
+                             command=["/bin/sh", "-c", check_cmd],
+                             stderr=False, stdin=False, stdout=True, tty=False,
+                             _request_timeout=10)
+                if "Forbidden" in resp or "Unauthorized" in resp or "kind" in resp:
+                    probe_msg += " | Cluster API: OK"
+                    details.append("Network Check: Cluster API egress connectivity verified")
+                else:
+                    return False, "Network Policy blocking cluster internal egress (Timeout/Error)", details
+            except:
+                pass 
+
+            dependencies = self._discover_dependencies(pod)
+            if dependencies:
+                details.append(f"Discovery: Identified {len(dependencies)} application dependencies via Environment Variables")
+                probe_msg += f" | Checking {len(dependencies)} deps..."
+                for host, port in dependencies:
+                    try:
+                        check_cmd = f"nc -zw2 {host} {port} && echo 'OK' || (timeout 1 bash -c 'echo > /dev/tcp/{host}/{port}') && echo 'OK'"
+                        resp = stream(self.v1.connect_get_namespaced_pod_exec,
+                                     pod_name, self.sandbox_ns,
+                                     command=["/bin/sh", "-c", check_cmd],
+                                     stderr=False, stdin=False, stdout=True, tty=False)
+                        if "not found" in resp or "No such file" in resp:
+                            details.append(f"Dependency Check: Skipped for {host}:{port} (no nc/bash in container)")
+                        elif "OK" not in resp:
+                            return False, f"Dependency Unreachable: {host}:{port} (Policy is too restrictive)", details
+                        else:
+                            details.append(f"Dependency Check: Connection to {host}:{port} verified (Egress Allowed)")
+                    except:
+                        return False, f"Dependency Unreachable: {host}:{port} (Policy is too restrictive)", details
+                probe_msg += " | Dependencies: OK"
+
+        if uc_id == "UC-02":
+            try:
+                trigger_cmd = (
+                    "TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null) && "
+                    "curl -m 2 -sk -H \"Authorization: Bearer $TOKEN\" "
+                    f"https://kubernetes.default.svc/api/v1/namespaces/{self.sandbox_ns}/pods"
+                )
+                resp = stream(self.v1.connect_get_namespaced_pod_exec,
+                             pod_name, self.sandbox_ns,
+                             command=["/bin/sh", "-c", trigger_cmd],
+                             stderr=False, stdin=False, stdout=True, tty=False,
+                             _request_timeout=10)
+                
+                if "Forbidden" in resp or "forbidden" in resp.lower():
+                    return False, "RBAC_FORBIDDEN (Needs higher RBAC level)", details
+                details.append("RBAC Check: Active API query successful (or correctly Unauthorized instead of Forbidden)")
+            except Exception as e:
+                pass
+
+            logs = self.get_logs(pod_name).lower()
+            if "forbidden" in logs or "cannot list" in logs or "unauthorized" in logs:
+                return False, "RBAC Forbidden detected in logs", details
+            details.append("RBAC Check: Verified no 'Permission Denied' errors in logs during workload execution")
+
+        if uc_id in ["UC-01", "UC-05"]:
+            details.append("Security Check: Application running with restricted SecurityContext (Non-root/Non-privileged)")
+
+        return True, probe_msg, details
+
+    def _discover_dependencies(self, pod: client.V1Pod) -> List[Tuple[str, int]]:
+        deps = []
+        for c in pod.spec.containers:
+            if not c.env: continue
+            
+            env_map = {e.name: e.value for e in c.env if e.value}
+            for name, value in env_map.items():
+                if ":" in value and value.rsplit(":", 1)[-1].isdigit():
+                    host, port = value.rsplit(":", 1)
+                    if not host.startswith("http"):
+                        deps.append((host, int(port)))
+                elif any(x in name.upper() for x in ["HOST", "ADDR"]):
+                    host = value
+                    base = name.upper().replace("HOST", "").replace("ADDR", "").strip("_")
+                    for p_key in [f"{base}_PORT", "PORT"]:
+                        if p_key in env_map and env_map[p_key].isdigit():
+                            deps.append((host, int(env_map[p_key])))
+                            break
+        return list(set(deps))
+
+    def _analyze_failure(self, logs, uc_id="", pod_context=None, security_profile=None):
+        # ── 1. FATAL WORKLOAD INVALIDITY DETECTION ──────────────────────────
+        # BUG-03/04 FIX: Only patterns that CANNOT be fixed by security patches.
+        # Removed "no such file or directory" (too broad — config files are fixable)
+        # Removed dynamic "permission denied" conditional (too broad — ROFS is fixable)
+        fatal_patterns = [
+            "executable file not found",
+            "ContainerCannotRun",
+            "InvalidImageName",
+            "ErrImagePull",
+            "ImagePullBackOff",
+            "exec format error",   # Wrong arch — not fixable
+            "OCI runtime create failed",
+        ]
+        if any(p.lower() in logs.lower() for p in fatal_patterns):
+            print(f"    [FATAL] Found unrecoverable workload error. Terminating.")
+            return False, "FATAL_WORKLOAD_INVALID"
+
+        if pod_context:
+            _diag_payload = {
+                "logs": logs[:2000],
+                "uc_id": uc_id,
+                "image": (pod_context or {}).get("images", ["unknown"])[0] if (pod_context or {}).get("images") else "unknown",
+                "env_vars": (pod_context or {}).get("env_vars", []),
+                "declared_ports": (pod_context or {}).get("ports", []),
+                "security_profile": security_profile or {}
+            }
+            _diag = _llm.diagnose(_diag_payload)
+            if _diag:
+                root_cause = _diag.get("root_cause", "UNKNOWN")
+                human      = _diag.get("human_readable", root_cause)
+                confidence = _diag.get("confidence", 0)
+                is_fatal   = _diag.get("is_fatal", True)
+                if root_cause != "HEALTHY" and is_fatal and confidence >= 0.70:
+                    return False, f"{root_cause}: {human}"
+                return True, "Healthy"
+
+        logs = re.sub(r'[^a-z0-9\s]', ' ', logs)
+        if any(x in logs for x in ["permission denied", "eacces", "operation not permitted", "forbidden"]):
+            if any(x in logs for x in ["bind", "port", "address already in use"]):
+                return False, "PORT_BIND_FAILED (Needs NET_BIND_SERVICE)"
+            if any(x in logs for x in ["mount", "filesystem", "rofs"]):
+                return False, "MOUNT_FAILED (Needs SYS_ADMIN or privileges)"
+            if any(x in logs for x in ["privilege escalation", "new privs"]):
+                return False, "ALLOW_PRIVILEGE_ESCALATION (Required by binary)"
+            return False, "PERMISSION_DENIED"
+
+        if any(x in logs for x in ["read only file system", "erofs", "cannot create directory"]):
+            return False, "FILESYSTEM_READONLY (Needs writable path)"
+
+        if any(x in logs for x in ["getaddrinfo", "enotfound", "name resolution"]):
+            return False, "DNS_RESOLUTION_FAILED (Network policy blocking DNS)"
+
+        if any(x in logs for x in ["exec format error", "cannot execute binary"]):
+            return False, "ARCH_MISMATCH (Wrong image architecture for this node)"
+
+        # ── DEPENDENCY CLASSIFIER ────────────────────────────────────────────
+        # Check BEFORE returning generic "Healthy" — dependency failures are
+        # often the real root cause when logs contain no obvious error.
+        dep_match = None
+        retry_seen = False
+        for pattern, label in self.DEPENDENCY_PATTERNS:
+            if pattern in logs:
+                if label is None:
+                    retry_seen = True  # note the retry signal, keep scanning
+                else:
+                    dep_match = label
+                    break
+        if dep_match:
+            return False, dep_match
+        if retry_seen and not logs.strip():
+            # Only "retry" with no other log = possibly a dependency wait loop
+            return False, "DEPENDENCY_NOT_READY (retry loop — possible dependency wait)"
+
+        # ── KUBERNETES EVENT ANALYSIS ─────────────────────────────────────────
+        # Events are fetched separately and merged into the diagnosis.
+        # They catch failures that are invisible in container logs.
+        if pod_context:
+            events = self.get_pod_events(pod_name=logs[:0] or "", namespace=None)
+            # Note: caller should pass events in; this fallback uses context
+
+        return True, "Healthy"
+
+    # ── DEPENDENCY-NOT-READY PATTERNS ─────────────────────────────────────────
+    # These error signatures indicate orchestration timing issues, NOT privilege
+    # failures. Classifying them correctly prevents false capability escalation.
+    DEPENDENCY_PATTERNS = [
+        # connection / socket refused
+        ("connection refused",           "DEPENDENCY_NOT_READY (upstream service not yet available)"),
+        ("connection reset by peer",     "DEPENDENCY_NOT_READY (upstream connection reset)"),
+        ("dial tcp",                     "DEPENDENCY_NOT_READY (TCP dial failed — upstream not ready)"),
+        ("econnrefused",                 "DEPENDENCY_NOT_READY (ECONNREFUSED — dependency not listening)"),
+        # DNS / name resolution loops
+        ("no such host",                 "DEPENDENCY_NOT_READY (DNS — hostname not yet registered)"),
+        ("temporary failure in name resolution", "DEPENDENCY_NOT_READY (DNS not ready)"),
+        ("nxdomain",                     "DEPENDENCY_NOT_READY (DNS NXDOMAIN — service DNS not propagated)"),
+        # upstream timeouts
+        ("context deadline exceeded",    "DEPENDENCY_NOT_READY (upstream timeout)"),
+        ("i/o timeout",                  "DEPENDENCY_NOT_READY (I/O timeout — upstream slow/unavailable)"),
+        # migration / readiness waits
+        ("waiting for database",         "DEPENDENCY_NOT_READY (migration waiting for DB)"),
+        ("waiting for migrations",       "DEPENDENCY_NOT_READY (migration not completed)"),
+        ("database is not ready",        "DEPENDENCY_NOT_READY (DB not ready)"),
+        ("retry",                        None),   # ambiguous — only used as a tie-breaker
+    ]
+
+    def get_pod_events(self, pod_name: str, namespace: str = None) -> List[str]:
+        """Fetch Kubernetes events for a pod. Returns a list of event message strings.
+
+        Events expose failures that NEVER appear in container logs:
+          - FailedMount (PVC not bound, secret missing)
+          - FailedScheduling (quota exceeded, node selector mismatch)
+          - BackOff / ImagePullBackOff
+          - CNI / network-attach failures
+          - Admission webhook rejections
+        """
+        ns = namespace or self.sandbox_ns
+        messages = []
+        try:
+            events = self.v1.list_namespaced_event(
+                ns,
+                field_selector=f"involvedObject.name={pod_name}",
+            )
+            for ev in events.items:
+                msg = (ev.message or "").strip()
+                reason = (ev.reason or "").strip()
+                if msg:
+                    messages.append(f"[{reason}] {msg}")
+        except Exception:
+            pass
+        return messages
+
+    def _is_transient_failure(self, reason: str, logs: str, restart_count: int, image: str) -> bool:
+        """Score whether a failure looks transient (race/timing) vs. deterministic.
+
+        Returns True  → wait-and-retry is the right action (don't escalate privileges).
+        Returns False → the failure is deterministic and needs a real fix.
+
+        Heuristics:
+         - restart_count == 1 + 'Healthy' diagnosis  → likely startup race
+         - known slow-boot image + timeout reason     → timing, not permission
+         - dependency-not-ready pattern in logs       → orchestration, not security
+        """
+        logs_lower = (logs or "").lower()
+        reason_lower = (reason or "").lower()
+        img_lower  = image.lower()
+
+        # 1. Dependency signals always indicate transient orchestration state
+        dep_keywords = [
+            "connection refused", "econnrefused", "dial tcp",
+            "no such host", "nxdomain", "context deadline exceeded",
+            "waiting for database", "waiting for migrations",
+        ]
+        if any(kw in logs_lower for kw in dep_keywords):
+            return True
+
+        # 2. First restart with a 'Healthy' log diagnosis on a known slow-boot image
+        slow_boot_images = set(self.PROBE_PROFILES.keys())
+        img_base = img_lower.split("/")[-1].split(":")[0]
+        is_slow   = any(si in img_base for si in slow_boot_images)
+        is_first_crash = restart_count <= 1
+        healthy_diag   = "healthy" in reason_lower and "crash" in reason_lower
+
+        if is_slow and is_first_crash and healthy_diag:
+            return True
+
+        return False
+
+    def _validate_admission(self, pod: client.V1Pod) -> Tuple[bool, str]:
+        """Dry-run the sandbox pod against the admission webhook stack.
+
+        Runs `kubectl apply --dry-run=server` before creating the real pod.
+        If OPA/Kyverno/PSA rejects it we get a clear error immediately instead
+        of waiting for the pod to fail after creation.
+
+        Returns (True, "") if admission passes, (False, reason) if rejected.
+        """
+        import tempfile, os
+        try:
+            api_client = client.ApiClient()
+            pod_dict = api_client.sanitize_for_serialization(pod)
+
+            # ── CRITICAL: inject GVK fields ───────────────────────────────────
+            # sanitize_for_serialization() is designed for REST API payloads,
+            # NOT for kubectl YAML. It omits apiVersion/kind, which causes:
+            #   "unable to decode: Object 'Kind' is missing"
+            # We must inject these BEFORE writing the temp file.
+            pod_dict["apiVersion"] = "v1"
+            pod_dict["kind"]       = "Pod"
+            # Ensure metadata.namespace is set so server-side dry-run routes correctly
+            if "metadata" not in pod_dict:
+                pod_dict["metadata"] = {}
+            if not pod_dict["metadata"].get("namespace"):
+                pod_dict["metadata"]["namespace"] = self.sandbox_ns
+
+            pod_yaml = yaml.dump(pod_dict, default_flow_style=False)
+
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix="_dryrun.yaml", delete=False, encoding="utf-8"
+                ) as tmp:
+                    tmp.write(pod_yaml)
+                    tmp_path = tmp.name
+
+                result = subprocess.run(
+                    ["kubectl", "apply", "--dry-run=server", "--validate=false", "-f", tmp_path,
+                     "--namespace", self.sandbox_ns],
+                    capture_output=True, text=True, timeout=15,
+                )
+            finally:
+                # Always clean up the temp file, even if subprocess.run raises
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+            if result.returncode != 0:
+                err = (result.stderr or result.stdout or "").strip()
+
+                # ── CLASSIFY THE ERROR ────────────────────────────────────────
+                # Not all dry-run failures are policy rejections.
+                # Missing sandbox dependencies (ConfigMaps, Secrets, PVCs,
+                # ServiceAccounts) produce non-zero exit codes too, but they
+                # are NOT security violations — they're infrastructure gaps in
+                # the sandbox namespace.  We must NOT block on these.
+                #
+                # Real policy violations (OPA / Kyverno / PSA) produce messages
+                # with distinctive keywords like "admission webhook", "denied",
+                # "violat", "forbid", "policy", "restricted", "baseline".
+                err_lower = err.lower()
+
+                # ── DEPENDENCY ERRORS → PASS (not a policy issue) ─────────────
+                _dependency_signals = [
+                    "not found",           # missing configmap / secret / SA
+                    "no such file",        # local file system issues
+                    "unable to connect",   # cluster unreachable (transient)
+                    "connection refused",  # cluster unreachable (transient)
+                    "context deadline",    # timeout during dry-run
+                ]
+                if any(sig in err_lower for sig in _dependency_signals):
+                    # This is a sandbox dependency gap, not a policy block.
+                    # Let the pod proceed — sandbox creation will expose the real issue.
+                    return True, ""
+
+                # ── POLICY VIOLATIONS → BLOCK ─────────────────────────────────
+                _policy_signals = [
+                    "admission webhook",   # OPA / Kyverno webhook denied it
+                    "denied",              # explicit deny
+                    "violat",              # "violates policy"
+                    "forbid",              # "forbidden"
+                    "restricted",          # PSA restricted profile
+                    "baseline",            # PSA baseline profile
+                    "privileged",          # PSA privileged block
+                    "policy",              # generic policy message
+                    "security",            # generic security message
+                ]
+                if any(sig in err_lower for sig in _policy_signals):
+                    return False, f"Admission rejected: {err[:300]}"
+
+                # ── UNKNOWN ERROR → LOG BUT PASS ──────────────────────────────
+                # If it's neither a known dependency gap nor a known policy
+                # keyword, don't block — log and proceed. This ensures an
+                # unexpected error format doesn't silently starve the ladder.
+                print(f"    [ADMISSION-WARN] Unclassified dry-run error (passing through): {err[:120]}")
+                return True, ""
+
+            return True, ""
+
+        except FileNotFoundError:
+            return True, ""  # kubectl not found — skip dry-run, proceed
+        except subprocess.TimeoutExpired:
+            return True, ""  # cluster unreachable — optimistic, proceed
+        except Exception as e:
+            return True, ""  # don't block on unexpected errors
+
+    def get_logs(self, pod_name):
+        try:
+            pod = self.v1.read_namespaced_pod(pod_name, self.sandbox_ns)
+            statuses = pod.status.container_statuses or []
+            use_previous = False
+            if statuses and statuses[0].restart_count > 0:
+                use_previous = True
+
+            logs = self.v1.read_namespaced_pod_log(
+                pod_name, 
+                self.sandbox_ns, 
+                tail_lines=200, 
+                previous=use_previous
+            )
+            return logs if logs else ""
+        except Exception as e:
+            try:
+                return self.v1.read_namespaced_pod_log(pod_name, self.sandbox_ns, tail_lines=200)
+            except:
+                return ""
+
+    def cleanup_sandbox(self, pod_name):
+        ops = [
+            lambda: self.v1.delete_namespaced_pod(
+                pod_name, self.sandbox_ns, grace_period_seconds=0
+            ),
+            lambda: self.rbac_v1.delete_namespaced_role(
+                f"role-{pod_name}", self.sandbox_ns
+            ),
+            lambda: self.rbac_v1.delete_namespaced_role_binding(
+                f"rb-{pod_name}", self.sandbox_ns
+            ),
+            lambda: self.v1.delete_namespaced_service_account(
+                f"sa-{pod_name}", self.sandbox_ns
+            ),
+            lambda: self.net_v1.delete_namespaced_network_policy(
+                f"np-{pod_name}", self.sandbox_ns
+            ),
+            lambda: self.custom_api.delete_namespaced_custom_object(
+                group="cilium.io", version="v2", namespace=self.sandbox_ns,
+                plural="ciliumnetworkpolicies", name=f"cnp-{pod_name}"
+            ),
+        ]
+        for op in ops:
+            try:
+                op()
+            except client.exceptions.ApiException as e:
+                pass
+            except Exception:
+                pass
+
+    def cleanup_all_orphans(self):
+        try:
+            self.v1.delete_collection_namespaced_pod(self.sandbox_ns, grace_period_seconds=0)
+            self.rbac_v1.delete_collection_namespaced_role(self.sandbox_ns)
+            self.rbac_v1.delete_collection_namespaced_role_binding(self.sandbox_ns)
+            self.v1.delete_collection_namespaced_service_account(self.sandbox_ns)
+            self.net_v1.delete_collection_namespaced_network_policy(self.sandbox_ns)
+        except Exception:
+            pass
+
+    def _inject_readiness_probe(self, container: client.V1Container):
+        """Auto-inject a TCP readiness probe if ports are defined."""
+        if not container.ports:
+            return
+        port = container.ports[0].container_port
+        container.readiness_probe = client.V1Probe(
+            tcp_socket=client.V1TCPSocketAction(port=port),
+            initial_delay_seconds=3,
+            period_seconds=5,
+            timeout_seconds=2,
+            failure_threshold=3
+        )
+
+    def _inject_startup_probe(self, container: client.V1Container):
+        """Auto-inject a startup probe using per-image PROBE_PROFILES for accurate windows."""
+        image = (container.image or "").lower()
+        profile = None
+        for key, vals in self.PROBE_PROFILES.items():
+            if key in image:
+                profile = vals
+                break
+
+        if profile is None:
+            return  # Not a known slow-boot image — skip startup probe
+
+        init_delay, period, fail_thresh = profile
+        if container.ports:
+            port = container.ports[0].container_port
+            container.startup_probe = client.V1Probe(
+                tcp_socket=client.V1TCPSocketAction(port=port),
+                initial_delay_seconds=init_delay,
+                period_seconds=period,
+                failure_threshold=fail_thresh,
+            )
+        else:
+            # Fallback to exec probe if no ports declared
+            container.startup_probe = client.V1Probe(
+                _exec=client.V1ExecAction(command=["ls", "/"]),
+                initial_delay_seconds=init_delay,
+                period_seconds=period,
+                failure_threshold=fail_thresh,
+            )
+
+    def _get_resource_baseline(self, image: str) -> Optional[dict]:
+        """Determine a realistic starting ladder level from IMAGE_KNOWLEDGE_BASE.
+        Skips guaranteed-fail levels where the image always needs a capability
+        that only appears higher in the ladder (e.g. NET_BIND_SERVICE at Level 4).
+        """
+        image_lower = image.lower()
+        for key, entry in self.IMAGE_KNOWLEDGE_BASE.items():
+            if key in image_lower and "min_level" in entry:
+                print(f"    [SMART-START] {key} requires Level {entry['min_level']}+ "
+                      f"({entry['min_level_reason']})")
+                return {"recommended_level": entry["min_level"]}
+        return None
+
+    def generate_fix_yaml(self, pod: client.V1Pod, uc_id: str, config: Dict, patches=None) -> str:
+        api_client = client.ApiClient()
+        pod_dict = api_client.sanitize_for_serialization(pod)
+        
+        labels = pod.metadata.labels or {}
+        pod_name = labels.get("original-pod", pod.metadata.name)
+        clean_metadata = {"name": pod_name}
+        config_name = config.get('name', 'minimal permissions')
+        clean_name = config_name.split(": ", 1)[-1] if "Level" in config_name else config_name
+        
+        reasoning = f"# SECURITY JUSTIFICATION: Application empirically verified to function with '{clean_name}'. Elevated privileges are not required.\n"
+        
+        if uc_id == "UC-02":
+            role = {
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "Role",
+                "metadata": clean_metadata,
+                "rules": config.get("rules", [])
+            }
+            binding = {
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "metadata": {"name": f"{clean_metadata['name']}-binding"},
+                "subjects": [{"kind": "ServiceAccount", "name": pod.spec.service_account_name or "default", "namespace": pod.metadata.namespace or "default"}],
+                "roleRef": {"kind": "Role", "name": clean_metadata['name'], "apiGroup": "rbac.authorization.k8s.io"}
+            }
+            return reasoning + yaml.dump(role, default_flow_style=False, sort_keys=False) + "---\n" + \
+                   yaml.dump(binding, default_flow_style=False, sort_keys=False)
+
+        elif uc_id == "UC-03":
+            fix = {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": clean_metadata,
+                "spec": {
+                    "podSelector": {},
+                    "policyTypes": config.get("policyTypes", [])
+                }
+            }
+            if config.get("ingress"): fix["spec"]["ingress"] = config["ingress"]
+            if config.get("egress"): fix["spec"]["egress"] = config["egress"]
+            return reasoning + yaml.dump(fix, default_flow_style=False, sort_keys=False)
+        else:
+            remediated_pod = self._build_sandbox_pod(pod, pod_name, uc_id, config, patches=patches)
+            fix_dict = api_client.sanitize_for_serialization(remediated_pod)
+            
+            fix_dict['apiVersion'] = "v1"
+            fix_dict['kind'] = "Pod"
+            
+            if 'status' in fix_dict: del fix_dict['status']
+            fix_dict['metadata'] = clean_metadata
+            
+            if 'spec' in fix_dict:
+                s = fix_dict['spec']
+                for k in ['nodeName', 'serviceAccount', 'volumeName']:
+                    if k in s: del s[k]
+            
+            return reasoning + yaml.dump(fix_dict, default_flow_style=False, sort_keys=False)
+
+    def _classify_failure(self, logs: str) -> str:
+        """Categorize runtime failures into structured buckets for better AI guidance.
+
+        Prioritised order:
+          1. Filesystem / volume issues (most common sandbox failure class)
+          2. Database ownership errors
+          3. Port binding failures
+          4. seccomp / capability signals (illegal instruction, syscall denied)
+          5. Generic permission errors
+          6. Resource exhaustion
+          7. Network / DNS
+          8. Dependency / orchestration signals
+          9. Unknown fallback
+        """
+        logs = logs.lower()
+        # ── 1. FILESYSTEM / VOLUME ────────────────────────────────────────────
+        if any(x in logs for x in ["read-only", "read only", "erofs"]):
+            return "FILESYSTEM_READONLY (Needs writable rootfs)"
+        # ── 2. DATABASE OWNERSHIP ────────────────────────────────────────────
+        if any(x in logs for x in ["wrong ownership", "must be started by the user",
+                                    "initdb: error", "data directory"]):
+            return "DATABASE_OWNERSHIP_ERROR (UID/GID mismatch — needs Image Default User)"
+        if any(x in logs for x in ["permission denied", "eacces"]) and \
+           any(db in logs for db in ["postgres", "pgsql", "redis", "mysql", "mongo"]):
+            return "DATABASE_OWNERSHIP_ERROR (UID/GID mismatch — needs Image Default User)"
+        # ── 3. PORT BINDING ──────────────────────────────────────────────────
+        if "bind() to" in logs and "permission denied" in logs:
+            return "PORT_BIND_FAILED (Privileged port < 1024)"
+        if "cannot bind to port" in logs or "bind: permission denied" in logs:
+            return "PORT_BIND_FAILED"
+        # ── 4. SECCOMP / CAPABILITY SIGNALS ─────────────────────────────────
+        # 'Operation not permitted' on a specific syscall is a seccomp/cap denial
+        if "operation not permitted" in logs and any(x in logs for x in ["syscall", "prctl", "setns", "clone", "pivot_root"]):
+            return "SECCOMP_SYSCALL_DENIED (seccomp/AppArmor blocking a required syscall)"
+        if "avc:  denied" in logs or "apparmor=\"denied\"" in logs:
+            return "LSM_POLICY_DENIED (AppArmor/SELinux AVC denial — review seccomp profile)"
+        if "illegal instruction" in logs:
+            return "SECCOMP_SYSCALL_DENIED (Illegal instruction — seccomp may block required syscall)"
+        # ── 5. GENERIC PERMISSIONS ───────────────────────────────────────────
+        if "cannot create" in logs:
+            return "PERMISSION_DENIED (Needs surgical volume mount or DAC_OVERRIDE)"
+        if "permission denied" in logs or "eacces" in logs or "operation not permitted" in logs:
+            return "PERMISSION_DENIED"
+        # ── 6. RESOURCE EXHAUSTION ───────────────────────────────────────────
+        if "oomkilled" in logs or "out of memory" in logs or "cannot allocate memory" in logs:
+            return "RESOURCE_EXHAUSTED (OOMKilled — increase memory limits via UC-08)"
+        if "no space left" in logs:
+            return "RESOURCE_EXHAUSTED (Disk full — increase ephemeral-storage limits)"
+        # ── 7. NETWORK / DNS ─────────────────────────────────────────────────
+        if any(x in logs for x in ["connection refused", "unreachable", "econnrefused"]):
+            return "NETWORK_BLOCK"
+        if any(x in logs for x in ["nslookup", "getent", "nxdomain", "no such host", "name or service not known"]):
+            return "DNS_FAILURE"
+        if "address already in use" in logs:
+            return "PORT_CONFLICT (Address already in use)"
+        # ── 8. ORCHESTRATION / DEPENDENCY ────────────────────────────────────
+        if any(x in logs for x in ["waiting for", "dial tcp", "context deadline exceeded", "connection reset by peer"]):
+            return "DEPENDENCY_NOT_READY (Service dependency unavailable — transient orchestration state)"
+        # ── 9. MEMORY CORRUPTION ─────────────────────────────────────────────
+        if "segmentation fault" in logs or "sigsegv" in logs:
+            return "MEMORY_CORRUPTION (Segfault — possible seccomp denial or app bug)"
+        return "UNKNOWN_CRASH"
+
+    def _extract_security_profile(self, pod: client.V1Pod) -> dict:
+        """Extract security-relevant features for better AI analysis."""
+        profile = {
+            "has_hostpath_volumes": False,
+            "hostpath_targets": [],
+            "has_privileged_container": False,
+            "has_docker_socket": False,
+            "has_host_network": False,
+            "has_sensitive_env_vars": False,
+            "requires_root": False,
+            "workload_type": "unknown"  # logging, monitoring, networking, compute
+        }
+        
+        # Detect workload type from image
+        images = [str(c.image).lower() for c in (pod.spec.containers or [])]
+        
+        is_logging = any(x in img for img in images for x in ["fluent", "filebeat", "logstash", "splunk", "syslog"])
+        is_monitoring = any(x in img for img in images for x in ["prometheus", "grafana", "datadog", "node-exporter", "agent", "collector"])
+        is_networking = any(x in img for img in images for x in ["calico", "cilium", "weave", "kube-proxy", "istio", "envoy"])
+
+        if is_logging:
+            profile["workload_type"] = "logging"
+        elif is_monitoring:
+            profile["workload_type"] = "monitoring"
+        elif is_networking:
+            profile["workload_type"] = "networking"
+        
+        # Analyze volumes
+        for vol in (pod.spec.volumes or []):
+            if vol.host_path:
+                profile["has_hostpath_volumes"] = True
+                profile["hostpath_targets"].append(vol.host_path.path)
+                if "/var/run/docker.sock" in vol.host_path.path:
+                    profile["has_docker_socket"] = True
+        
+        # Analyze containers
+        for c in pod.spec.containers:
+            if c.security_context:
+                if c.security_context.privileged:
+                    profile["has_privileged_container"] = True
+                if c.security_context.run_as_user == 0:
+                    profile["requires_root"] = True
+            
+            # Check for secrets in env vars
+            if c.env:
+                secret_patterns = ["KEY", "SECRET", "TOKEN", "PASSWORD"]
+                if any(p in e.name.upper() for e in c.env for p in secret_patterns):
+                    profile["has_sensitive_env_vars"] = True
+        
+        if pod.spec.host_network:
+            profile["has_host_network"] = True
+        
+        return profile
+
+    def _validate_production_safety(self, config: dict, namespace: str, 
+                                    image: str, active_patches: list) -> tuple[bool, str]:
+        """
+        Final safety check before recommending a fix for production.
+        Returns (is_safe, reason)
+        """
+        violations = []
+        
+        # Check 1: No docker socket in production unless explicitly approved
+        for patch in active_patches:
+            if patch.get("type") == "volume":
+                path = patch.get("mountPath", "")
+                if "docker.sock" in path:
+                    violations.append("Docker socket mount detected. Use Kubernetes CRI API instead.")
+        
+        # Check 2: Privileged mode requires explicit approval
+        if config.get("privileged"):
+            violations.append("Privileged mode detected. Manual approval required for production.")
+        
+        # Check 3: Dangerous capabilities
+        dangerous_caps = {"SYS_ADMIN", "SYS_MODULE", "SYS_BOOT", "SYS_RAWIO"}
+        added_caps = set(config.get("add_caps", []))
+        if added_caps & dangerous_caps:
+            violations.append(f"Dangerous capabilities detected: {added_caps & dangerous_caps}")
+        
+        # Check 4: Production namespace protection (Root User)
+        if namespace.lower() in PROD_NAMESPACES:
+            if config.get("runAsUser") == 0:
+                violations.append("Running as root in production namespace. MANUAL_APPROVAL_REQUIRED.")
+        
+        # Check 5: Stateful Path Protection (Persistence Awareness)
+        # BUG-12 FIX: patches never have an 'emptyDir' key — check path targeting instead.
+        # The engine always creates emptyDir for all volume patches, so any volume patch
+        # targeting a stateful path is implicitly an emptyDir-backed mount.
+        stateful_paths = {
+            "/var/lib/postgresql/data",
+            "/var/lib/mysql",
+            "/data/db",       # MongoDB
+            "/var/lib/redis",
+            "/bitnami",
+            "/var/jenkins_home"
+        }
+        for patch in active_patches:
+            if patch.get("type") == "volume":
+                mpath = patch.get("mountPath", "")
+                if any(mpath.startswith(sp) for sp in stateful_paths):
+                    violations.append(f"Persistence Risk: emptyDir on stateful path '{mpath}' causes data loss on restart. Use a PVC.")
+
+        if violations:
+            return False, " | ".join(violations)
+        
+        return True, "Production safety checks passed"

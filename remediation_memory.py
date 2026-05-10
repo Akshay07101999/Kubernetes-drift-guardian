@@ -74,10 +74,10 @@ def _make_key(uc_id: str, image: str, error_reason: str, pod_fingerprint: Option
     # Add fingerprint to key for production-critical attributes
     if pod_fingerprint:
         critical_attrs = [
-            "has_hostpath",
+            "has_hostpath_volumes",   # fixed: was 'has_hostpath' — field produced by _extract_security_profile
             "has_docker_socket",
-            "privileged_required",
-            "host_network",
+            "has_privileged_container",  # fixed: was 'privileged_required'
+            "has_host_network",           # fixed: was 'host_network'
             "declared_ports"
         ]
         fp_data = {k: pod_fingerprint.get(k) for k in critical_attrs}

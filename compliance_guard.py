@@ -24,10 +24,17 @@ class ComplianceGuard:
         """
         violations = []
         
+        DANGEROUS_CAPS = {"SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE", "SYS_MODULE", "SYS_RAWIO"}
+
         # 1. Base Config Checks
         if uc_id == "UC-01":
             if config.get("privileged") is True:
                 violations.append("5.2.1: Privileged container enabled")
+            if config.get("allowPrivilegeEscalation") is True:
+                violations.append("5.2.5: allowPrivilegeEscalation is True")
+            for cap in config.get("add_caps", []):
+                if cap.upper() in DANGEROUS_CAPS:
+                    violations.append(f"5.2.5: Dangerous capability granted: {cap}")
 
         elif uc_id == "UC-05":
             if config.get("runAsUser") == 0:
@@ -64,12 +71,16 @@ class ComplianceGuard:
         # 2. Patch-Specific Checks (For LLM Suggestions)
         if patch:
             if patch.get("type") == "capability":
-                pass
-            
+                cap = (patch.get("add") or "").upper()
+                if cap in DANGEROUS_CAPS:
+                    violations.append(f"5.2.5: LLM suggested dangerous capability: {cap}")
+
             if patch.get("type") == "volume":
-                # Volumes are generally compliant (e.g. tmpfs) unless they mount sensitive host paths
-                # But for our scope, we only worry about the core UC impacts
-                pass
+                # Flag sensitive host-path mounts (e.g. docker socket, host root)
+                mount = patch.get("mountPath", "")
+                sensitive = ["/var/run/docker.sock", "/proc", "/sys", "/host", "/"]
+                if any(mount.startswith(s) for s in sensitive):
+                    violations.append(f"5.2.x: Sensitive host path mounted: {mount}")
 
         status = "COMPLIANT" if not violations else "NON-COMPLIANT"
         benchmark = cls.UC_MAP.get(uc_id, {}).get("id", "Unknown")

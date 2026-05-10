@@ -99,6 +99,7 @@ def log_drift(namespace, uc_id, desc, resource_name):
 
 def apply_verified_fix(drift_id, namespace, resource_name, suggested_fix_json):
     print(f"  Applying verified fix for {drift_id}...")
+    temp_file = None
     try:
         # 1. Parse the fix
         fix_data = json.loads(suggested_fix_json)
@@ -107,15 +108,21 @@ def apply_verified_fix(drift_id, namespace, resource_name, suggested_fix_json):
             print("  No YAML fix found in data.")
             return
 
-        # 2. Write to temporary file
-        temp_file = f"temp_fix_{drift_id}.yaml"
-        with open(temp_file, "w") as f:
+        # 2. Write to a unique temp file (Fix #3: prevents race conditions in --watch mode)
+        import tempfile as _tempfile
+        with _tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False, prefix=f'dg_fix_{drift_id}_') as f:
             f.write(fix_yaml)
+            temp_file = f.name
 
-        # 3. Apply via kubectl (Use replace --force to handle immutable pod fields)
+        # 3. Apply via kubectl (Fix #2: shell=False prevents shell injection via namespace/filename)
         print(f"  [EXEC] kubectl replace --force -f {temp_file} -n {namespace}")
-        result = subprocess.run(f"kubectl replace --force -f {temp_file} -n {namespace}", shell=True, capture_output=True, text=True)
-        
+        result = subprocess.run(
+            ["kubectl", "replace", "--force", "-f", temp_file, "-n", namespace],
+            shell=False,
+            capture_output=True,
+            text=True
+        )
+
         if result.returncode == 0:
             print(f"  [SUCCESS] Verified fix applied to {namespace}")
             # 4. Update status in DynamoDB
@@ -127,12 +134,13 @@ def apply_verified_fix(drift_id, namespace, resource_name, suggested_fix_json):
             )
         else:
             print(f"  [ERROR] Failed to apply fix: {result.stderr}")
-            
-        # Cleanup
-        if os.path.exists(temp_file): os.remove(temp_file)
 
     except Exception as e:
         print(f"  [!] Error applying fix: {e}")
+    finally:
+        # Cleanup guaranteed even if an exception is raised (Fix #3 complement)
+        if temp_file and os.path.exists(temp_file):
+            os.remove(temp_file)
 
 def check_pending_fixes():
     if VERBOSE:
@@ -186,15 +194,53 @@ def run_scan(verbose=False):
         for uc_id, data in audit_results.items():
             print(f"{uc_id:<10} | {data['desc']:<40} | {data['dev']:<25} | {data['prod']}")
 
-    # Export for Dashboard
+    # Export high-level audit for Dashboard
     try:
         with open("audit_results.json", "w") as f:
             json.dump(audit_results, f)
-    except:
-        pass
+    except Exception as _audit_err:
+        print(f"  [!] WARNING: Failed to write audit_results.json: {_audit_err}")
+
+    # Export initial detections for live dashboard feedback
+    initial_summary = []
+    try:
+        # Group detections by pod for a cleaner initial view
+        pod_detections = {}
+        for task in pending_remediations:
+            ns = task['ns']
+            # Improved pod name extraction
+            v0 = task['violations'][0]
+            if " (via " in v0:
+                res_name = v0.split(' (')[0].split('/')[-1]
+            else:
+                res_name = v0.split('/')[-1].split(' ')[0]
+            
+            key = (ns, res_name)
+            if key not in pod_detections:
+                pod_detections[key] = {"drifts": [], "violations": []}
+            
+            if task['uc']['id'] not in pod_detections[key]["drifts"]:
+                pod_detections[key]["drifts"].append(task['uc']['id'])
+            pod_detections[key]["violations"].extend(task['violations'])
+
+        for (ns, pod), data in pod_detections.items():
+            initial_summary.append({
+                "pod": pod,
+                "ns": ns,
+                "drifts": ", ".join(data["drifts"]),
+                "remediation": "DETECTED",
+                "risk": "WAITING",
+                "score": 0,
+                "initial_violations": data["violations"]
+            })
+            
+        with open("scan_summary.json", "w") as f:
+            json.dump(initial_summary, f)
+    except Exception as e:
+        print(f"  [!] WARNING: Failed to write initial scan_summary.json: {e}")
 
     # PHASE 2: Intelligent Discovery
-    final_summary_data = []
+    final_summary_data = initial_summary # Start with live detected list
 
     if pending_remediations:
         # Group tasks by (namespace, resource)
@@ -234,6 +280,21 @@ def run_scan(verbose=False):
             outcome = _run_consolidated(analyzer, ns, res_name, group['ucs'], group['drift_ids'])
             
             if outcome:
+                # Find the existing entry in final_summary_data and update it
+                for item in final_summary_data:
+                    if item['pod'] == group['display_name'] and item['ns'] == ns:
+                        item["remediation"] = outcome["remediation_status"]
+                        item["risk"] = outcome["residual_risk"]
+                        item["score"] = outcome["score"]
+                        break
+
+                # Update the export for live dashboard updates
+                try:
+                    with open("scan_summary.json", "w") as f:
+                        json.dump(final_summary_data, f)
+                except Exception as _write_err:
+                    print(f"  [!] WARNING: Failed to update scan_summary.json: {_write_err}")
+
                 conflict_status = outcome.get("conflict_status", "CLEAN")
                 conflict_note = ""
                 if conflict_status == "DEADLOCK":
@@ -246,15 +307,6 @@ def run_scan(verbose=False):
                     f"{outcome['remediation_status']} | {outcome['residual_risk']} | "
                     f"{outcome['score']}/100{conflict_note}"
                 )
-
-                final_summary_data.append({
-                    "pod": group['display_name'],
-                    "ns": ns,
-                    "drifts": ", ".join([u['id'] for u in group['ucs']]),
-                    "remediation": outcome["remediation_status"],
-                    "risk": outcome["residual_risk"],
-                    "score": outcome["score"]
-                })
 
                 # RemediationAnalyzer already handles dev-only auto-apply.
 
