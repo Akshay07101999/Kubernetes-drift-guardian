@@ -340,6 +340,62 @@ class SandboxManager:
             "min_level": 2,
             "min_level_reason": "Fluent Bit reads host logs — needs DAC_READ_SEARCH to access /var/log as non-root",
         },
+        # ── GENERAL PURPOSE RUNTIMES ───────────────────────────────────────────
+        # Python: .pyc bytecode is written to __pycache__ next to source files.
+        # For 'python3 -c ...' style commands this doesn't apply, but for apps
+        # running from .py files, /tmp is the standard writable scratch space.
+        "python": {
+            "writable_paths": ["/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Python apps generally need only /tmp for scratch; no special caps required",
+        },
+        # Go binaries are fully static — they write only to /tmp at most.
+        "golang": {
+            "writable_paths": ["/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Go static binaries are self-contained; only /tmp needed for scratch",
+        },
+        # Ruby on Rails / Sinatra apps need writable tmp for assets and logs.
+        "ruby": {
+            "writable_paths": ["/tmp", "/app/tmp", "/app/log"],
+            "min_level": 0,
+            "min_level_reason": "Ruby/Rails apps write to tmp/ and log/ within the app directory",
+        },
+        # JVM writes temp files and JIT caches to /tmp.
+        "java": {
+            "writable_paths": ["/tmp"],
+            "min_level": 0,
+            "min_level_reason": "JVM writes JIT cache and temp files to /tmp",
+        },
+        "eclipse-temurin": {
+            "writable_paths": ["/tmp"],
+            "min_level": 0,
+            "min_level_reason": "JVM writes JIT cache and temp files to /tmp",
+        },
+        "openjdk": {
+            "writable_paths": ["/tmp"],
+            "min_level": 0,
+            "min_level_reason": "JVM writes JIT cache and temp files to /tmp",
+        },
+        # .NET runtime writes temp compilation artifacts to /tmp.
+        "dotnet": {
+            "writable_paths": ["/tmp"],
+            "min_level": 0,
+            "min_level_reason": ".NET runtime writes temp artifacts to /tmp",
+        },
+        # Busybox / Alpine are utility images — only /tmp needed.
+        "busybox": {
+            "writable_paths": ["/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Busybox utility containers need only /tmp for scratch",
+        },
+        # Alpine Linux: used heavily as a sidecar base image.
+        # Has the same requirement as busybox: /tmp for scratch space only.
+        "alpine": {
+            "writable_paths": ["/tmp"],
+            "min_level": 0,
+            "min_level_reason": "Alpine sidecar containers need only /tmp for scratch",
+        },
     }
 
     # ── PROBE PROFILES ────────────────────────────────────────────────────────
@@ -388,6 +444,27 @@ class SandboxManager:
         "service_mesh":       {"caps": ["NET_ADMIN", "NET_RAW"],              "max_uid": 1000, "rofs": True},
         "debugger":           {"caps": ["SYS_PTRACE", "DAC_READ_SEARCH"],     "max_uid": 0,    "rofs": False},
     }
+
+    # ── DANGEROUS VOLUME PATH BLOCK-LIST ─────────────────────────────────────
+    # Paths that must NEVER be injected as emptyDir volume mounts, regardless
+    # of where the suggestion comes from (memory, AI, KB, or LLM patch).
+    # These paths are host-level resources that would either be blocked by the
+    # production safety gate (causing a PASS→BLOCK loop) or silently grant host
+    # access that defeats the entire security hardening exercise.
+    #
+    # SINGLE SOURCE OF TRUTH: all five injection sites reference this constant.
+    # Add new paths here and they are automatically blocked everywhere.
+    _DANGEROUS_VOLUME_PATHS: frozenset = frozenset({
+        "/var/run/docker.sock",   # Docker daemon socket — grants full host access
+        "/var/run/containerd",    # containerd runtime socket
+        "/var/run/crio",          # CRI-O runtime socket
+        "/run/containerd",        # alternate containerd path
+        "/proc",                  # host process tree — full kernel visibility
+        "/sys",                   # kernel sysfs — hardware/kernel manipulation
+        "/dev",                   # host devices — raw block access
+        "/etc/shadow",            # Unix password hashes
+        "/etc/kubernetes",        # cluster credentials & PKI
+    })
 
     def __init__(self, sandbox_ns="drift-sandbox"):
         self.sandbox_ns = sandbox_ns
@@ -535,6 +612,42 @@ class SandboxManager:
                 {"name": "Level 8: root with file caps (Atomic)", "runAsUser": 0, "allowPrivilegeEscalation": False, "drop_caps": ["ALL"], "add_caps": ["CHOWN", "FOWNER"], "readOnlyRootFilesystem": False},
                 {"name": "Level 9: root with identity caps (Atomic)", "runAsUser": 0, "allowPrivilegeEscalation": False, "drop_caps": ["ALL"], "add_caps": ["SETUID", "SETGID"], "readOnlyRootFilesystem": False}
             ],
+            # ── DATABASE WORKLOAD LADDER (UC-05) ──────────────────────────────────
+            # Databases (Redis, Postgres, MySQL, Mongo, etc.) GENUINELY need a
+            # writable filesystem for WAL files, data directories, and socket files.
+            # Enforcing readOnlyRootFilesystem on them is architecturally incorrect.
+            # This ladder starts at Level 2 (writable FS) and enforces all other
+            # hardening controls: Non-Root, drop ALL caps, no privilege escalation.
+            "UC-05-DATABASE": [
+                {"name": "Level 0: DB Baseline — Writable FS, Non-Root, Drop ALL",
+                 "runAsUser": 999, "runAsGroup": 999, "fsGroup": 999,
+                 "runAsNonRoot": True, "allowPrivilegeEscalation": False,
+                 "drop_caps": ["ALL"], "add_caps": [],
+                 "readOnlyRootFilesystem": False},  # Writable: DB needs it
+                {"name": "Level 1: DB — group-based file access (fsGroup 2000)",
+                 "runAsUser": 999, "runAsNonRoot": True,
+                 "allowPrivilegeEscalation": False,
+                 "fsGroup": 2000, "drop_caps": ["ALL"],
+                 "readOnlyRootFilesystem": False},
+                {"name": "Level 2: DB — CHOWN/FOWNER for data dir init",
+                 "runAsUser": 999, "runAsNonRoot": True,
+                 "allowPrivilegeEscalation": False,
+                 "drop_caps": ["ALL"], "add_caps": ["CHOWN", "FOWNER"],
+                 "readOnlyRootFilesystem": False},
+                {"name": "Level 3: DB — DAC_OVERRIDE for permission-sensitive init",
+                 "runAsUser": 999, "runAsNonRoot": True,
+                 "allowPrivilegeEscalation": False,
+                 "drop_caps": ["ALL"], "add_caps": ["DAC_OVERRIDE"],
+                 "readOnlyRootFilesystem": False},
+                {"name": "Level 4: DB — Image default UID (dynamic)",
+                 "runAsUser": None, "runAsNonRoot": True,
+                 "allowPrivilegeEscalation": False,
+                 "drop_caps": ["ALL"], "add_caps": [],
+                 "readOnlyRootFilesystem": False},
+                {"name": "Level 5: DB — Root user minimal (last resort)",
+                 "runAsUser": 0, "allowPrivilegeEscalation": False,
+                 "drop_caps": ["ALL"], "readOnlyRootFilesystem": False},
+            ],
             "UC-08": [ # Resource Limits
                 {"name": "Level 0: Ultra-tight", "privileged": False, "allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "automountServiceAccountToken": False, "drop_caps": ["ALL"], "readOnlyRootFilesystem": True, "req": {"cpu": "25m", "memory": "32Mi", "ephemeral-storage": "50Mi"}, "lim": {"cpu": "50m", "memory": "64Mi", "ephemeral-storage": "100Mi"}},
                 {"name": "Level 1: Tight", "req": {"cpu": "50m", "memory": "64Mi"}, "lim": {"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "256Mi"}},
@@ -594,6 +707,20 @@ class SandboxManager:
                 "PERMISSION_DENIED":    2,  # Start at basic file ops if generic permission denied
             },
             "UC-05": {},  # Architectural-First: AI must fix with volumes/fsGroup before escalating.
+            # ── DB WORKLOAD LADDER ERROR ROUTING ──────────────────────────────────────
+            # When the UC-05-DATABASE ladder is active, map known DB startup errors to
+            # the correct level so the engine jumps intelligently instead of walking
+            # blindly from Level 0.
+            "UC-05-DATABASE": {
+                "PERMISSION_DENIED":          2,  # Jump to CHOWN/FOWNER for data dir init
+                "DATABASE_OWNERSHIP_ERROR":   4,  # Jump to Image Default User (defer to image USER)
+                "CHOWN":                      2,  # Ownership change needed
+                "MKDIR":                      2,  # Directory creation permission issue
+                "FILESYSTEM_READONLY":        0,  # Already writable — something else is wrong, start fresh
+                "INITDB":                     4,  # Postgres initdb fails — try image default UID
+                "DATA DIRECTORY":             4,  # DB data dir issue — try image default UID
+                "LOCK FILE":                  1,  # Socket/lock file — try fsGroup
+            },
             "UC-08": {
                 "OOMKILLED":            2,  # Need more memory -> Level 2 (Standard)
                 "OUT OF MEMORY":        2,
@@ -645,20 +772,21 @@ class SandboxManager:
         if any(x in name or x in image for x in ["debug", "trace", "gdb", "strace", "perf"]):
             return "debugger"
 
-        # ── Metrics / observability ───────────────────────────────────────────
-        if any(x in name or x in image for x in
-               ["exporter", "metric", "prometheus", "telegraf", "statsd",
-                "datadog", "newrelic", "otel", "collector"]):
-            # Distinguish between active collectors (need caps) vs passive exporters (zero caps)
-            if any(x in name or x in image for x in ["prometheus", "collector", "agent", "telegraf", "datadog", "newrelic", "vector"]):
-                return "metrics_collector"
-            return "metrics_exporter"
-
-        # ── Log shippers ──────────────────────────────────────────────────────
+        # ── Log shippers (checked BEFORE metrics — prevents log-collector clash) ───
         if any(x in name or x in image for x in
                ["log", "fluentd", "fluentbit", "fluent", "logstash",
-                "filebeat", "vector", "shipper"]):
+                "filebeat", "shipper"]):
             return "log_shipper"
+
+        # ── Metrics / observability (after log to avoid log-collector clash) ───────
+        if any(x in name or x in image for x in
+               ["exporter", "metric", "prometheus", "telegraf", "statsd",
+                "datadog", "newrelic", "otel", "collector", "vector"]):
+            # Distinguish active collectors (need caps) vs passive exporters (zero caps)
+            if any(x in name or x in image for x in
+                   ["prometheus", "collector", "agent", "telegraf", "datadog", "newrelic", "vector"]):
+                return "metrics_collector"
+            return "metrics_exporter"
 
         # ── Backup agents ─────────────────────────────────────────────────────
         if any(x in name or x in image for x in
@@ -796,6 +924,52 @@ class SandboxManager:
              print(f"    [WORKLOAD-DETECT] Identified MONITORING workload. Using logging ladder as baseline.")
              ladder = self.PERMISSION_LADDERS["UC-01-LOGGING-AGENT"]
 
+        # ── DATABASE WORKLOAD DETECTION ───────────────────────────────────────────
+        # For known DB images, skip readOnlyRootFilesystem enforcement entirely.
+        # Databases genuinely need a writable filesystem for WAL, sockets, and data.
+        # Enforcing ROFS on them is architecturally wrong. We use a dedicated ladder
+        # that starts from writable FS and enforces all other controls (Non-Root, Caps).
+        _DB_IMAGE_KEYWORDS = {"postgres", "mysql", "mariadb", "mongodb", "mongo",
+                               "cassandra", "elasticsearch", "redis", "kafka", "zookeeper"}
+        _all_images = [c.image or "" for c in (original_pod.spec.containers or [])]
+        # Use exact base-name matching to avoid false-positives on redis-exporter,
+        # postgres-exporter, etc. "redis:7-alpine" → base="redis" → IS a DB.
+        # "redis-exporter:latest" → base="redis-exporter" → NOT a DB.
+        # Also strip SHA digests: "postgres@sha256:abc" → base="postgres".
+        _is_database_workload = any(
+            img.lower().split("/")[-1].split(":")[0].split("@")[0] in _DB_IMAGE_KEYWORDS
+            for img in _all_images
+        )
+        if _is_database_workload and uc_id == "UC-05":
+            print(f"    [WORKLOAD-DETECT] Identified DATABASE workload. Using DB ladder (writable FS is expected).")
+            ladder = self.PERMISSION_LADDERS["UC-05-DATABASE"]
+
+        # ── UC-03 INGRESS LADDER SELECTION ──────────────────────────────────────
+        # UC-03-INGRESS is selected when the pod fingerprint indicates it is a
+        # SERVICE RECEIVER (e.g., a backend API, database, or cache that other
+        # services connect TO). In that case, ingress policies are the critical
+        # control — egress-only policies leave incoming traffic unprotected.
+        # Heuristic: any pod whose name or labels suggest it exposes a service
+        # (api, svc, service, backend, server, web, gateway, cache, db, database)
+        # needs ingress rules. All other pods use the egress-focused UC-03 ladder.
+        if uc_id == "UC-03":
+            _ingress_keywords = {
+                "api", "svc", "service", "backend", "server", "web",
+                "gateway", "cache", "db", "database", "redis", "postgres",
+                "mysql", "mongo", "kafka", "frontend", "app"
+            }
+            _pod_name_lower = (pod_name or "").lower()
+            _pod_labels = getattr(original_pod.metadata, 'labels', None) or {}
+            _label_values = " ".join(_pod_labels.values()).lower()
+            _is_service_receiver = any(
+                k in _pod_name_lower or k in _label_values
+                for k in _ingress_keywords
+            )
+            if _is_service_receiver and "UC-03-INGRESS" in self.PERMISSION_LADDERS:
+                print(f"    [WORKLOAD-DETECT] Pod '{pod_name}' identified as SERVICE RECEIVER. "
+                      f"Using UC-03-INGRESS ladder (ingress rules are the critical control).")
+                ladder = self.PERMISSION_LADDERS["UC-03-INGRESS"]
+
         # PHASE 0: DRIFT MEMORY LOOKUP (Jump-Start, not Bypass)
         # If we have seen this image + error pattern before and solved it,
         # we use memory to set the starting ladder level, skipping known-useless
@@ -849,10 +1023,12 @@ class SandboxManager:
                 ai_level   = drift_rec.get("recommended_level")
                 ai_caps    = drift_rec.get("required_capabilities", [])
 
-                # Always apply volume/patch suggestions regardless of confidence.
-                # Volumes are additive and safe — adding an emptyDir never makes
-                # a pod less secure.
                 for vol in drift_rec.get("required_volumes", []):
+                    _vp = vol.get("mountPath") or vol.get("mount_path", "")
+                    if _vp and any(_vp == _b or _vp.startswith(_b + "/")
+                                   for _b in self._DANGEROUS_VOLUME_PATHS):
+                        print(f"    [SECURITY-GUARD] Dropping dangerous AI volume suggestion: {_vp}")
+                        continue
                     drift_patches.append({"type": "volume", **vol})
 
                 # Apply capability and UID overrides only if confidence meets the
@@ -896,9 +1072,16 @@ class SandboxManager:
         # 3. SMART-START: Resource & Memory Insights
         insights = _memory.get_image_insights(image)
         if insights.get("verified_paths"):
-            print(f"    [MEMORY-INSIGHT] Pre-loading known writable paths: {insights['verified_paths']}")
-            for path in insights["verified_paths"]:
-                drift_patches.append({"type": "volume", "mountPath": path})
+            safe_paths = [p for p in insights["verified_paths"]
+                          if not any(p == b or p.startswith(b + "/")
+                                     for b in self._DANGEROUS_VOLUME_PATHS)]
+            if safe_paths:
+                print(f"    [MEMORY-INSIGHT] Pre-loading known writable paths: {safe_paths}")
+                for path in safe_paths:
+                    drift_patches.append({"type": "volume", "mountPath": path})
+            _unsafe = set(insights["verified_paths"]) - set(safe_paths)
+            if _unsafe:
+                print(f"    [MEMORY-INSIGHT] Dropping dangerous cached paths: {sorted(_unsafe)}")
 
         # ── INITIAL LEVEL: Memory → AI → KB (hard floor) ──────────────────────
         # Priority order for starting level:
@@ -909,25 +1092,43 @@ class SandboxManager:
         current_level = _memory_starting_level  # Use memory + AI consensus as starting point
 
         if uc_id == "UC-08":
-            baseline = self._get_resource_baseline(image)
-            if baseline:
-                current_level = max(current_level, baseline["recommended_level"])
-                print(f"    [SMART-START] {image} UC-08 baseline: Level {current_level} ({ladder[current_level]['name']})")
+            # NOTE: _get_resource_baseline reads IMAGE_KNOWLEDGE_BASE min_level values
+            # which are UC-01-specific (e.g. postgres=10 for Image Default User level).
+            # UC-08 only has 7 levels (0-6). Applying a KB min_level of 10 here would
+            # cause an IndexError at ladder[current_level]. We skip this lookup for UC-08.
+            # The KB hard floor below also correctly guards with kb_min_level < len(ladder).
+            pass  # UC-08 resource baseline from IMAGE_KNOWLEDGE_BASE intentionally skipped
 
         # KB hard floor: if the image CANNOT work below a certain level, enforce it.
         img_base_kb = image.split("/")[-1].split(":")[0].lower()
         kb_info = self.IMAGE_KNOWLEDGE_BASE.get(img_base_kb, {})
         kb_min_level = kb_info.get("min_level", 0)
-        if kb_min_level > current_level and kb_min_level < len(ladder):
-            print(f"    [KB-SKIP] {img_base_kb} requires min Level {kb_min_level} ({kb_info.get('min_level_reason', '')}). Enforcing hard floor.")
-            current_level = kb_min_level
+        # BUG-3 FIX: The KB stores UC-01 level indices (e.g. postgres=Level 10).
+        # When a specialised shorter ladder is active (e.g. UC-05-DATABASE has 6
+        # levels), kb_min_level >= len(ladder) and the old guard `kb_min_level < len(ladder)`
+        # silently dropped the floor entirely — Postgres started at Level 0 on the DB
+        # ladder, hit a permission crash, and produced 0 bytes of logs.
+        # Fix: cap to the last valid level on the ACTIVE ladder so the floor is always honoured.
+        safe_kb_floor = min(kb_min_level, len(ladder) - 1)
+        if safe_kb_floor > current_level:
+            print(f"    [KB-SKIP] {img_base_kb} requires min Level {safe_kb_floor} "
+                  f"(KB={kb_min_level}, capped to ladder len {len(ladder)}). "
+                  f"Reason: {kb_info.get('min_level_reason', '')}")
+            current_level = safe_kb_floor
 
         if current_level > 0:
-            print(f"    [JUMP-START] Starting escalation at Level {current_level} (memory={_memory_starting_level}, kb_floor={kb_min_level}).")
+            print(f"    [JUMP-START] Starting escalation at Level {current_level} "
+                  f"(memory={_memory_starting_level}, kb_floor={safe_kb_floor}).")
 
         # Pre-load memory patches into drift floor (they are sandbox-verified writable paths).
         # AI Phase -1 may have already added to drift_patches; these are merged additively.
         for p in _memory_preload_patches:
+            if p.get("type") == "volume":
+                _mp = p.get("mountPath", "")
+                if any(_mp == _b or _mp.startswith(_b + "/")
+                       for _b in self._DANGEROUS_VOLUME_PATHS):
+                    print(f"    [MEMORY-SKIP] Dropping dangerous preload path: {_mp}")
+                    continue
             if p not in drift_patches:
                 drift_patches.append(p)
         
@@ -971,10 +1172,19 @@ class SandboxManager:
 
             # ── NEGATIVE MEMORY SKIP ──────────────────────────────────────────
             # If this capability combination is already known to fail, skip it.
-            # This improves convergence speed by not retrying useless configs.
-            trying_caps = current_config.get("add_caps", [])
-            if trying_caps and _memory.is_known_bad(uc_id, image, trying_caps):
-                print(f"    [MEMORY-SKIP] Skipping known-bad cap combo for {image}: {trying_caps}")
+            # IMPORTANT: Check only the LADDER-NATIVE caps (ladder[current_level]),
+            # NOT the merged current_config. Drift overrides from the AI analysis
+            # (e.g. NET_BIND_SERVICE suggested for the starting level) persist in
+            # drift_overrides and bleed into current_config at EVERY level via
+            # _merge_configs. This causes MEMORY-SKIP to fire at levels 4 and 5
+            # of the DB ladder even though those levels have no caps of their own —
+            # the merged config carries NET_BIND_SERVICE from the drift floor.
+            # Drift caps are the AI's hypothesis, not a permanent trait of the level.
+            # The MEMORY-SKIP gate must only block when the ladder itself specifies
+            # a cap set that has already been proven to fail.
+            _ladder_native_caps = ladder[current_level].get("add_caps", [])
+            if _ladder_native_caps and _memory.is_known_bad(uc_id, image, _ladder_native_caps):
+                print(f"    [MEMORY-SKIP] Skipping known-bad cap combo for {image}: {_ladder_native_caps}")
                 current_level += 1
                 continue
             
@@ -1011,9 +1221,49 @@ class SandboxManager:
                 if healthy:
                     self._live_clear()
                     print(f"    [PASS]  [{uc_id}] Level {current_level}: Stabilized with surgical permissions.")
-                    
+
                     elapsed_to_ready = time.time() - start_time_iter
-                    # RECORD SUCCESS: Persist the fix to global memory
+
+                    # ── PRODUCTION SAFETY GATE (runs BEFORE recording success) ──────
+                    # A PASS in the sandbox does NOT automatically mean production-safe.
+                    # The safety gate checks for architectural violations:
+                    #   - Docker socket mounts (host access)
+                    #   - Privileged mode at high level
+                    #   - emptyDir on stateful DB paths (silent data loss)
+                    # CRITICAL: record_success MUST run AFTER this gate.
+                    # If we record success before and the gate blocks, the poisoned
+                    # config becomes the jump-start for future scans of the same image,
+                    # causing an infinite PASS→BLOCK loop on every subsequent scan.
+                    if namespace.lower() in PROD_NAMESPACES:
+                        is_safe, violation_reason = self._validate_production_safety(current_config, namespace, image, active_patches)
+                        if not is_safe:
+                            print(f"    [BLOCK] [{uc_id}] Production safety violation: {violation_reason}")
+                            # BUG-1 FIX: Do NOT abort the whole scan on the first block.
+                            # The blocked config worked in the sandbox but is architecturally
+                            # unsafe for production (e.g. docker.sock mount). Treating this
+                            # as a final failure causes complex-monitor to return FAILED even
+                            # though Level 4 passed. Instead, record it as a known-bad config,
+                            # strip the offending patches from the drift floor, and continue
+                            # the search at the next level. The engine will find a cleaner fix.
+                            self.cleanup_sandbox(sandbox_pod_name)
+                            # Record the violation so negative memory prevents revisiting it.
+                            _memory.record_failure(uc_id, image, current_config.get("add_caps", []),
+                                                   f"PRODUCTION_SAFETY_VIOLATION: {violation_reason}")
+                            # Strip the specific offending patches from drift_patches so they
+                            # are not carried into the next level's active_patches.
+                            if "docker.sock" in violation_reason.lower():
+                                drift_patches[:] = [p for p in drift_patches
+                                                    if "docker.sock" not in p.get("mountPath", "")]
+                                session_patches[:] = [p for p in session_patches
+                                                      if "docker.sock" not in p.get("mountPath", "")]
+                            trial_log.append(f"Level {current_level} blocked: {violation_reason}")
+                            current_level += 1
+                            session_overrides = {}
+                            session_patches = []
+                            continue
+
+                    # RECORD SUCCESS: Persist the verified fix to global memory.
+                    # Runs AFTER the safety gate so only truly safe configs are cached.
                     _memory.record_success(
                         uc_id=uc_id,
                         image=image,
@@ -1023,15 +1273,14 @@ class SandboxManager:
                         config=current_config,
                         pod_fingerprint=pod_fingerprint
                     )
-                    # NEW: Production Safety Gate
-                    if namespace.lower() in PROD_NAMESPACES:
-                        is_safe, violation_reason = self._validate_production_safety(current_config, namespace, image, active_patches)
-                        if not is_safe:
-                            print(f"    [BLOCK] [{uc_id}] Production safety violation: {violation_reason}")
-                            self.cleanup_sandbox(sandbox_pod_name)
-                            return SandboxResult(False, current_level, None, trial_log, attempts, f"PRODUCTION_SAFETY_VIOLATION: {violation_reason}", current_config, details, applied_patches=active_patches, compliance_report={"production_safe": False, "violations": violation_reason})
-
-                    _memory.record_success_context(image, elapsed_to_ready, active_patches)
+                    _safe_patches_for_meta = [
+                        p for p in active_patches
+                        if not (p.get("type") == "volume" and
+                                any(p.get("mountPath", "") == _b or
+                                    p.get("mountPath", "").startswith(_b + "/")
+                                    for _b in self._DANGEROUS_VOLUME_PATHS))
+                    ]
+                    _memory.record_success_context(image, elapsed_to_ready, _safe_patches_for_meta)
 
                     fix_yaml = self.generate_fix_yaml(sandbox_pod, uc_id, current_config, patches=active_patches)
                     compliance = ComplianceGuard.check_compliance(uc_id, current_config)
@@ -1070,14 +1319,18 @@ class SandboxManager:
                 self.cleanup_sandbox(sandbox_pod_name)
 
                 # ── NEGATIVE MEMORY: Record known-bad cap combinations ────────
-                # If this config had explicit capabilities, record it as a failure.
-                # Future scans for the same image will skip this combo.
-                tried_caps = list(current_config.get("add_caps", []) + [
-                    c for o in [drift_overrides, session_overrides]
-                    for c in o.get("add_caps", [])
-                ])
-                if tried_caps:
-                    _memory.record_failure(uc_id, image, tried_caps, reason)
+                # Record only the LADDER-NATIVE caps + session surgical caps as the
+                # failed combo. current_config.add_caps already includes drift_overrides
+                # (they were merged in via _merge_configs). Adding drift_overrides again
+                # would double-count them and create a superset that doesn't match any
+                # real future test, causing the negative memory to be ineffective.
+                # Drift caps are the AI's hypothesis — they stay in drift_overrides and
+                # the MEMORY-SKIP already ignores them (checks ladder-native caps only).
+                _native_caps = list(ladder[current_level].get("add_caps", []))
+                _session_caps = list(session_overrides.get("add_caps", []))
+                _recorded_bad_caps = list(dict.fromkeys(_native_caps + _session_caps))  # dedup, preserve order
+                if _recorded_bad_caps:
+                    _memory.record_failure(uc_id, image, _recorded_bad_caps, reason)
 
                 # ── PROBE-AWARE REMEDIATION ───────────────────────────────────
                 # Before escalating privileges, check if this is a slow-start image
@@ -1145,16 +1398,17 @@ class SandboxManager:
                         session_patches.append(patch)
                         llm_arch_attempts += 1
                         trial_log.append(f"Level {current_level} retry: Architectural fix applied ({patch.get('type')})")
-                        continue 
+                        continue
 
-                # STAGE 2: Surgical Escalation
-                # NOTE: Skipped for UC-08 — resource-limit levels only change cpu/memory.
-                # Suggesting runAsUser/capabilities on a resource ladder is incorrect and
-                # was causing the AI to inject irrelevant security patches during UC-08 scans.
+                # BUG-4 FIX: _get_surgical_escalation was dead code — it lived after
+                # `continue` inside `if patch:`, so it NEVER executed. Moved it
+                # here as a separate block that fires when the AI arch fix found
+                # nothing (patch is None) but ROFS is still the diagnosis.
+                # This is the correct contract: try volume fix first; if that's
+                # exhausted (llm_arch_attempts >= 2 or no patch), try surgical.
                 if uc_id != "UC-08" and current_level < total_levels - 1:
                     if current_level not in surgical_attempted_at:
-                        print(f"    [AI-SURGICAL] Refining Level {current_level} -> {current_level+1}...")
-                        patches = self._get_surgical_escalation(
+                        surgical_patches = self._get_surgical_escalation(
                             logs=logs,
                             current_config=current_config,
                             next_level_config=ladder[current_level + 1],
@@ -1162,13 +1416,14 @@ class SandboxManager:
                             active_patches=active_patches,
                             uc_id=uc_id
                         )
-                        if patches:
-                            print(f"    [AI-SURGICAL] Applied patches: {list(patches.keys())}")
+                        if surgical_patches:
+                            print(f"    [AI-SURGICAL] Refining Level {current_level} -> {current_level+1}: "
+                                  f"{list(surgical_patches.keys())}")
                             surgical_attempted_at.add(current_level)
-                            session_overrides = {k: v for k, v in patches.items() if k != "volume_mounts"}
-                            # Special handling for volume mounts in surgical patches
-                            if "volume_mounts" in patches:
-                                for vm in patches["volume_mounts"]:
+                            session_overrides = {k: v for k, v in surgical_patches.items()
+                                                 if k != "volume_mounts"}
+                            if "volume_mounts" in surgical_patches:
+                                for vm in surgical_patches["volume_mounts"]:
                                     patch_obj = {"type": "volume", **vm}
                                     if patch_obj not in session_patches:
                                         session_patches.append(patch_obj)
@@ -1179,15 +1434,18 @@ class SandboxManager:
                 trial_log.append(f"Level {current_level} failed: {reason}")
 
                 # ── UNKNOWN CRASH ESCALATION ──────────────────────────────────
-                # If we've seen 3+ consecutive crashes where the LLM found no error
-                # pattern ("Healthy" diagnosis on a crashing pod), blindly walking
+                # If we've seen 3+ consecutive crashes where _classify_failure
+                # returned UNKNOWN_CRASH (no pattern matched), blindly walking
                 # the ladder won't help. Force a deep LLM diagnosis.
-                consecutive_healthy_crashes = sum(
+                # FIX: check 'UNKNOWN_CRASH' in the trial log ENTRY — not in
+                # 'reason' (the current failure string). Checking 'reason' made
+                # this counter always 0, so this escalation never fired.
+                consecutive_unknown_crashes = sum(
                     1 for entry in trial_log[-3:]
-                    if "failed" in entry and "Healthy" in reason
+                    if "failed" in entry and "UNKNOWN_CRASH" in entry
                 )
-                if consecutive_healthy_crashes >= 3 and pod_context:
-                    print(f"    [UNKNOWN-CRASH] 3 consecutive 'Healthy' diagnoses on crashing pod. Forcing deep LLM analysis...")
+                if consecutive_unknown_crashes >= 3 and pod_context:
+                    print(f"    [UNKNOWN-CRASH] {consecutive_unknown_crashes} consecutive UNKNOWN_CRASH diagnoses. Forcing deep LLM analysis...")
                     try:
                         deep_diag = _llm.diagnose({
                             "logs": logs[:3000],
@@ -1261,6 +1519,71 @@ class SandboxManager:
         else:
             # UC-08/01/05: Default to 'default' SA to avoid 'ServiceAccount not found' in sandbox namespace
             new_spec.service_account_name = "default"
+
+        # ── INIT CONTAINER NEUTRALIZATION ──────────────────────────────────────
+        # initContainers run sequentially before any main container starts.
+        # Production init containers commonly:
+        #   - Wait for a DB to be ready (db-check, wait-for-it.sh)
+        #   - Run schema migrations (migrate, flyway, liquibase)
+        #   - Fetch secrets or certificates from external services
+        # In the sandbox, none of those external services exist, so init containers
+        # block forever or crash — preventing the security context of the MAIN
+        # containers from ever being tested. Replace all initContainers with a
+        # no-op that exits immediately so main containers can start.
+        if new_spec.init_containers:
+            for ic in new_spec.init_containers:
+                print(f"    [SECURITY-SCRUB] initContainer '{ic.name}': replacing with sandbox no-op (exits 0).")
+                ic.command = ["sh", "-c", "echo 'sandbox: init skipped' && exit 0"]
+                ic.args = None
+
+        # ── SECRET / CONFIGMAP ENV VAR NEUTRALIZATION (containers + init_containers) ──
+        # Kubernetes validates secretKeyRef at POD ADMISSION TIME for ALL containers
+        # (including init_containers whose command is already replaced with exit 0).
+        # A missing secret causes CreateContainerConfigError at every ladder level.
+        # Fix: replace references with a sandbox placeholder in both container lists.
+        def _neutralize_env_refs(container_list):
+            for container in (container_list or []):
+                if not container.env:
+                    continue
+                for env_var in container.env:
+                    if env_var.value_from is None:
+                        continue
+                    if env_var.value_from.secret_key_ref is not None:
+                        secret_name = env_var.value_from.secret_key_ref.name
+                        print(f"    [SECURITY-SCRUB] Env '{env_var.name}': replacing secretKeyRef "
+                              f"'{secret_name}' with sandbox placeholder.")
+                        env_var.value_from = None
+                        env_var.value = "sandbox-placeholder"
+                    elif env_var.value_from.config_map_key_ref is not None:
+                        cm_name = env_var.value_from.config_map_key_ref.name
+                        try:
+                            self.v1.read_namespaced_config_map(cm_name, self.sandbox_ns)
+                            # Exists in sandbox — leave it as-is
+                        except Exception as _env_cm_err:
+                            if "not found" in str(_env_cm_err).lower() or "(404)" in str(_env_cm_err):
+                                print(f"    [SECURITY-SCRUB] Env '{env_var.name}': replacing missing "
+                                      f"configMapKeyRef '{cm_name}' with sandbox placeholder.")
+                                env_var.value_from = None
+                                env_var.value = "sandbox-placeholder"
+
+        _neutralize_env_refs(new_spec.containers)
+        _neutralize_env_refs(new_spec.init_containers)  # validated at admission even with exit 0
+
+
+        # ── IMAGEPULLSECRETS STRIP ──────────────────────────────────────────────
+        # imagePullSecrets reference credentials for private container registries.
+        # These secrets don't exist in the sandbox namespace and cause ImagePullBackOff
+        # at EVERY ladder level, making the security context completely untestable.
+        # Stripping them forces Kubernetes to try pulling without credentials.
+        # Public images will still pull. Private images will fail with ImagePullBackOff
+        # (correct honest result — the image itself is not accessible in sandbox).
+        if new_spec.image_pull_secrets:
+            scrubbed_ips = [s.name for s in new_spec.image_pull_secrets]
+            print(f"    [SECURITY-SCRUB] Stripping imagePullSecrets: {scrubbed_ips} "
+                  f"(not present in sandbox namespace).")
+            new_spec.image_pull_secrets = None
+
+
 
         # ALWAYS apply security baseline for all UCs
         # ── 0. DANGEROUS VOLUME SCRUBBING ─────────────────────────────────
@@ -1344,9 +1667,45 @@ class SandboxManager:
 
 
         # Remove corresponding volumeMounts from containers
+        # Also collect the MOUNT PATHS that were scrubbed so we can detect
+        # containers whose commands depend on those paths (e.g. log-shippers
+        # running "tail -f /var/log/host/syslog" after the hostPath is removed).
+        _scrubbed_mount_paths = set()
         for container in new_spec.containers:
             if container.volume_mounts:
+                for m in container.volume_mounts:
+                    if m.name in removed_vol_names:
+                        _scrubbed_mount_paths.add(m.mount_path)
                 container.volume_mounts = [m for m in container.volume_mounts if m.name not in removed_vol_names]
+
+        # ── COMMAND-VOLUME DEPENDENCY DETECTION ────────────────────────────
+        # After scrubbing a hostPath volume, any container whose command
+        # references the now-missing mount path will immediately crash
+        # (e.g. "tail -f /var/log/host/syslog" with /var/log/host removed).
+        # This causes CrashLoopBackOff on EVERY ladder level, blocking the
+        # engine from testing the security context of OTHER containers.
+        # Fix: replace the broken command with a sandbox-safe no-op.
+        if _scrubbed_mount_paths:
+            for container in new_spec.containers:
+                cmd_parts = list(container.command or []) + list(container.args or [])
+                cmd_str = " ".join(cmd_parts)
+                # Use path-boundary matching to avoid false positives:
+                # mount path "/data" must NOT match command arg "/datadir/app.py".
+                # A real dependency is when the exact path OR a sub-path appears
+                # in the command (e.g. "/data/" prefix or exact "/data" token).
+                _refs_scrubbed_path = any(
+                    p == cmd_str or          # entire command IS the path (unlikely but safe)
+                    (" " + p) in cmd_str or  # path as argument with leading space
+                    (p + "/") in cmd_str or  # path as directory prefix (e.g. /data/file)
+                    cmd_str.startswith(p)    # path at very start of command string
+                    for p in _scrubbed_mount_paths
+                )
+                if _refs_scrubbed_path:
+                    print(f"    [SECURITY-SCRUB] Container '{container.name}' command references "
+                          f"a scrubbed volume path. Replacing with sandbox no-op to prevent "
+                          f"CrashLoopBackOff blocking other container tests.")
+                    container.command = ["sh", "-c", "sleep 3600"]
+                    container.args = None
 
         if not new_spec.security_context:
             new_spec.security_context = client.V1PodSecurityContext()
@@ -1375,18 +1734,36 @@ class SandboxManager:
             if not container.command:
                 continue
             img = (container.image or "").lower()
-            server_bin = next((b for k, b in _SERVER_BINARIES.items() if k in img), None)
-            if not server_bin:
-                continue  # not a recognised server image — never touch it
             cmd_str = " ".join(container.command + (container.args or []))
 
-            # CASE A: package manager blocks startup — always strip
+            # ── UNIVERSAL PACKAGE MANAGER STRIP ────────────────────────────────────
+            # Any container running apt/yum/apk/pip as part of its command will hang
+            # for 80-150 seconds during sandbox tests, causing a timeout failure at
+            # EVERY ladder level regardless of the security configuration.
+            # This applies to ALL images — not just recognised server binaries.
+            # e.g. ubuntu:22.04 running "apt update && apt install net-tools && sleep 3600"
+            # is replaced with "sleep 3600" to allow the security context to be tested.
             if any(pm in cmd_str for pm in _PKG_MANAGERS):
-                print(f"    [SECURITY-SCRUB] Stripping setup command on '{img}' "
-                      f"(package manager blocks '{server_bin}' startup) — restoring default entrypoint.")
-                container.command = None
-                container.args = None
+                # Preserve any meaningful final command after the package manager block
+                # by using a simple no-op if no server binary follows.
+                server_bin = next((b for k, b in _SERVER_BINARIES.items() if k in img), None)
+                if server_bin and server_bin in cmd_str.lower():
+                    # Server binary is in the command — restore default entrypoint
+                    print(f"    [SECURITY-SCRUB] Stripping setup command on '{img}' "
+                          f"(package manager blocks '{server_bin}' startup) — restoring default entrypoint.")
+                    container.command = None
+                    container.args = None
+                else:
+                    # No server binary — replace with a no-op to keep the container alive
+                    print(f"    [SECURITY-SCRUB] Stripping package manager command on '{img}' "
+                          f"— replacing with sandbox no-op (sleep 3600).")
+                    container.command = ["sh", "-c", "sleep 3600"]
+                    container.args = None
                 continue
+
+            server_bin = next((b for k, b in _SERVER_BINARIES.items() if k in img), None)
+            if not server_bin:
+                continue  # not a recognised server image and no pkg mgr — leave command as-is
 
             # CASE B: no package manager, server NOT called — pure no-op, strip it
             if server_bin not in cmd_str.lower():
@@ -1407,7 +1784,12 @@ class SandboxManager:
         for container in new_spec.containers:
             img = (container.image or "").lower()
             kb_entry = next(
-                (entry for key, entry in self.IMAGE_KNOWLEDGE_BASE.items() if key in img),
+                # Use exact base-name matching (same as DB detection) to prevent
+                # false-positive KB path injection into exporter/monitoring images.
+                # e.g. "redis-exporter" → base="redis-exporter" → no KB match.
+                # e.g. "redis:7-alpine"  → base="redis"          → KB match ✔️
+                (entry for key, entry in self.IMAGE_KNOWLEDGE_BASE.items()
+                 if img.split("/")[-1].split(":")[0].split("@")[0] == key),
                 None
             )
             if kb_entry:
@@ -1420,6 +1802,16 @@ class SandboxManager:
                             break
                     if is_already_mounted:
                         continue
+
+                    # ── BLOCKED MOUNT PATH GUARD ────────────────────────────────────
+                    # Some paths must NEVER be injected as emptyDir mounts, even if
+                    # drift memory learned them as 'writable paths' from a prior test.
+                    # Injecting an emptyDir at /var/run/docker.sock creates a socket
+                    # path that the production safety gate will correctly block —
+                    # causing a PASS→BLOCK false-positive (sandbox passes, safety fails).
+                    if any(path == bp or path.startswith(bp)
+                           for bp in self._DANGEROUS_VOLUME_PATHS):
+                        continue  # silently skip — this path is architecturally dangerous
 
                     # Use consistent naming for auto-injected volumes
                     v_name = re.sub(r'[^a-z0-9-]', '-', path.strip('/').replace('/', '-')).lower()[:58]
@@ -1503,8 +1895,61 @@ class SandboxManager:
             # Enforce: UID 0 forces runAsNonRoot=False, UID None leaves it as-is.
             if container.security_context.run_as_user == 0:
                 container.security_context.run_as_non_root = False
+
+            # ── LEVEL 10 GUARD: Known Root-Default Images ──────────────────────────
+            # At Level 10, runAsUser=None means "defer to image USER directive".
+            # For generic utility images (alpine, ubuntu, busybox, debian, centos),
+            # the image has NO USER directive — they default to UID 0 (root).
+            # If runAsNonRoot=True is also set, Kubernetes rejects the pod with
+            # CreateContainerConfigError — a spec-level error that prevents the test
+            # from even starting, causing false FAILED results on ALL other pods too.
+            # Fix: assign UID 65534 (nobody) to these containers so the spec is valid.
+            # This ONLY applies when runAsUser is None (Level 10 image-default mode).
+            # All other levels (0-9, 11-12) set an explicit UID and are unaffected.
+            _ROOT_DEFAULT_IMAGES = {
+                # Base OS images — default to root unless USER is explicitly set
+                "alpine", "ubuntu", "debian", "centos", "amazonlinux",
+                "busybox", "scratch", "distroless", "fedora", "archlinux",
+                # Runtime images — official Docker images run as root by default
+                # unless a USER directive is set in the Dockerfile.
+                # python:3.9-slim, node:18-alpine, ruby:3, golang:1.21 all default UID=0.
+                "python", "node", "ruby", "golang", "php", "rust",
+                "dotnet", "perl", "swift", "elixir", "erlang",
+            }
+            _img_lower = (container.image or "").lower()
+            # Strip registry prefix, tag, and SHA digest:
+            # "redis:7-alpine" → "redis", "nginx:alpine" → "nginx"
+            # "alpine@sha256:abc" → "alpine"
+            _base_name = _img_lower.split("/")[-1].split(":")[0].split("@")[0]
+            _is_root_default = _base_name in _ROOT_DEFAULT_IMAGES
+            if (container.security_context.run_as_user is None
+                    and container.security_context.run_as_non_root
+                    and _is_root_default):
+                container.security_context.run_as_user = 65534  # nobody — safe, non-root, always present
             if "readOnlyRootFilesystem" in config:
-                container.security_context.read_only_root_filesystem = config["readOnlyRootFilesystem"]
+                # ── PER-CONTAINER DB EXEMPTION ────────────────────────────────────────
+                # If THIS specific container uses a known database image, always keep
+                # the filesystem writable — regardless of what the ladder says.
+                # This prevents false failures on Postgres/Redis/MySQL data dirs while
+                # still enforcing ROFS on non-DB sidecars (e.g. Alpine backup-agents)
+                # in the same pod. This is per-CONTAINER, not per-POD.
+                _DB_CONTAINER_KEYWORDS = {
+                    "postgres", "mysql", "mariadb", "mongodb", "mongo",
+                    "cassandra", "elasticsearch", "redis", "kafka", "zookeeper"
+                }
+                _this_image = (container.image or "").lower()
+                # Exact base-name match + SHA digest strip:
+                # "redis:7-alpine" → "redis" (DB)
+                # "redis-exporter" → not DB
+                # "postgres@sha256:abc" → "postgres" (DB)
+                _this_base = _this_image.split("/")[-1].split(":")[0].split("@")[0]
+                _this_container_is_db = _this_base in _DB_CONTAINER_KEYWORDS
+
+                if _this_container_is_db and config.get("readOnlyRootFilesystem", False):
+                    # Override: DB container must stay writable
+                    container.security_context.read_only_root_filesystem = False
+                else:
+                    container.security_context.read_only_root_filesystem = config["readOnlyRootFilesystem"]
 
             # ── ALWAYS ENFORCE: allowPrivilegeEscalation ──────────────────
             # Kubernetes Rule: If privileged=true, allowPrivilegeEscalation MUST be true.
@@ -1660,14 +2105,62 @@ class SandboxManager:
                     if protected_volume_conflict:
                         continue
 
+                    # ── SAFEGUARD 2: DATABASE IMAGE DETECTION (ROFS-AWARE) ──────────────
+                    # Only block emptyDir injection if the ladder is actively testing
+                    # readOnlyRootFilesystem=True. In that case, injecting emptyDir
+                    # would be "cheating" — the sandbox passes ROFS but silently wipes
+                    # the DB on every pod restart.
+                    #
+                    # HOWEVER: If the ladder already has readOnlyRootFilesystem=False
+                    # (i.e. the DB ladder), there is NO ROFS test to cheat on. The DB
+                    # genuinely needs a writable volume just to START. Blocking it here
+                    # causes CrashLoopBackOff at every level, exhausting the ladder
+                    # and producing a false FAILED result.
+                    #
+                    # Rule: BLOCK only when ROFS=True is being tested.
+                    #       ALLOW when ROFS=False (DB ladder or any writable-FS level).
+                    _DB_IMAGES = {"postgres", "mysql", "mariadb", "mongodb", "mongo", "cassandra", "elasticsearch", "redis"}
+                    _DB_DATA_PATHS = {"/var/lib/postgresql", "/var/lib/mysql", "/var/lib/mongodb",
+                                      "/data/db", "/data", "/bitnami", "/var/lib/cassandra",
+                                      "/usr/share/elasticsearch/data"}
+                    _container_images = [c.image or "" for c in (new_spec.containers or [])]
+                    # Exact base-name match + SHA digest strip to avoid false-positives
+                    _is_db_image = any(
+                        img.lower().split("/")[-1].split(":")[0].split("@")[0] in _DB_IMAGES
+                        for img in _container_images
+                    )
+                    _is_db_data_path = any(mount_path.startswith(dp) for dp in _DB_DATA_PATHS)
+                    _ladder_enforces_rofs = config.get("readOnlyRootFilesystem", False)
+
+                    if _is_db_image and _is_db_data_path and _ladder_enforces_rofs:
+                        # ROFS=True + DB data path → block injection (would be a cheat)
+                        print(f"    [SAFEGUARD] Database Image '{mount_path}': BLOCKING emptyDir injection (ROFS test active).")
+                        print(f"                [REASON] Persistent path must be backed by a real PVC in production.")
+                        print(f"                [ACTION] Sandbox will test without this mount. Expect PARTIAL if ROFS fails.")
+                        if not hasattr(self, '_remediation_advisories'):
+                            self._remediation_advisories = []
+                        self._remediation_advisories.append(
+                            f"Persistence Required: '{mount_path}' needs a PVC. emptyDir BLOCKED — ROFS test was active.")
+                        continue  # Skip volume injection — let the test fail naturally
+
+                    # ── SAFEGUARD 3: BLOCKED MOUNT PATHS (LLM PATCH SECTION) ──────────────
+                    # The KB injection section already guards these paths, but an AI
+                    # surgical patch could suggest the same dangerous paths as a
+                    # volume fix. Block them here too so the LLM cannot cause a
+                    # PASS→BLOCK false-positive (sandbox passes, safety gate blocks).
+                    if any(mount_path == bp or mount_path.startswith(bp + "/")
+                           for bp in self._DANGEROUS_VOLUME_PATHS):
+                        print(f"    [SAFEGUARD] BLOCKING LLM-suggested mount '{mount_path}': architecturally dangerous path.")
+                        continue
+
                     # ── SAFE TO APPLY ─────────────────────────────────────────────────────
                     # Sanitise name: Kubernetes volume names allow only alphanumeric and '-'
                     raw_name = p.get("name", mount_path.replace("/", "-"))
                     v_name = re.sub(r'[^a-z0-9-]', '-', raw_name.lower()).strip('-')[:63]
-                    
+
                     # Ensure consistent naming with auto-volumes if they point to the same path
                     auto_name = "auto-" + re.sub(r'[^a-z0-9-]', '-', mount_path.strip('/').replace('/', '-')).lower()[:58]
-                    
+
                     if not any(v.name == v_name or v.name == auto_name for v in (new_spec.volumes or [])):
                         if not new_spec.volumes: new_spec.volumes = []
                         new_spec.volumes.append(client.V1Volume(name=v_name, empty_dir=client.V1EmptyDirVolumeSource()))
@@ -1690,47 +2183,8 @@ class SandboxManager:
                             if mount_path.startswith(m.mount_path.rstrip('/') + '/'):
                                 is_redundant = True
                                 break
-                        
+
                         if not is_redundant:
-                            c.volume_mounts.append(client.V1VolumeMount(name=v_name, mount_path=mount_path))
-
-                    # ── SAFEGUARD 2: DATABASE IMAGE DETECTION ────────────────────────────
-                    # For known database images, emptyDir on data paths is DANGEROUS.
-                    # These apps need persistent storage -- an emptyDir "fix" will make
-                    # the sandbox pass but silently wipe the DB on every pod restart.
-                    # We flag this as ADVISORY instead of auto-applying.
-                    _DB_IMAGES = {"postgres", "mysql", "mariadb", "mongodb", "mongo", "cassandra", "elasticsearch", "redis"}
-                    _DB_DATA_PATHS = {"/var/lib/postgresql", "/var/lib/mysql", "/var/lib/mongodb",
-                                      "/data/db", "/data", "/bitnami", "/var/lib/cassandra",
-                                      "/usr/share/elasticsearch/data"}
-                    _container_images = [c.image or "" for c in (new_spec.containers or [])]
-                    _is_db_image = any(db in img.lower() for db in _DB_IMAGES for img in _container_images)
-                    _is_db_data_path = any(mount_path.startswith(dp) for dp in _DB_DATA_PATHS)
-
-                    if _is_db_image and _is_db_data_path:
-                        # Allow transient emptyDir in sandbox so we can validate the security context.
-                        # The final advisory in the YAML output will note that a PVC is required.
-                        print(f"    [SAFEGUARD] Database Image '{mount_path}': allowing transient emptyDir for sandbox validation.")
-                        print(f"                [ADVISORY] Use a PersistentVolumeClaim for '{mount_path}' in production.")
-                        if not hasattr(self, '_remediation_advisories'):
-                            self._remediation_advisories = []
-                        self._remediation_advisories.append(
-                            f"Persistence Required: '{mount_path}' needs a PVC (transient emptyDir used in sandbox)")
-
-                    # ── SAFE TO APPLY ─────────────────────────────────────────────────────
-                    # Sanitise name: Kubernetes volume names allow only alphanumeric and '-'
-                    raw_name = p.get("name", mount_path.replace("/", "-"))
-                    v_name = re.sub(r'[^a-z0-9-]', '-', raw_name.lower()).strip('-')[:63]
-                    if not any(v.name == v_name for v in new_spec.volumes or []):
-                        if not new_spec.volumes: new_spec.volumes = []
-                        new_spec.volumes.append(client.V1Volume(name=v_name, empty_dir=client.V1EmptyDirVolumeSource()))
-                    for c in new_spec.containers:
-                        if not c.volume_mounts: c.volume_mounts = []
-                        # Also skip if a parent of this path is already mounted
-                        already_covered = any(
-                            mount_path.startswith(m.mount_path) for m in c.volume_mounts
-                        )
-                        if not already_covered:
                             c.volume_mounts.append(client.V1VolumeMount(name=v_name, mount_path=mount_path))
                 elif p["type"] == "capability":
                     cap = p.get("add", "").upper()
@@ -1784,7 +2238,17 @@ class SandboxManager:
         """Deep merge baseline config with surgical overrides.
         REPLACEMENT MODEL: Overrides for specific fields replace the baseline value.
         CAPABILITY SYNTHESIS: Capabilities are combined as a UNION set.
+
+        NONE GUARD: If the override value is None, we do NOT propagate it over
+        an existing non-None base value for security-sensitive fields.
+        Rationale: Level 10 sets runAsUser=None as the 'defer to image' sentinel.
+        If drift_overrides contains runAsUser=999 (AI recommendation), merging
+        Level 10 over drift_overrides must NOT wipe the 999 with None.
+        None is treated as 'omit/defer', not 'override with None'.
         """
+        _NONE_IS_SENTINEL_FIELDS = {
+            "runAsUser", "runAsGroup", "fsGroup", "supplementalGroups"
+        }
         merged = copy.deepcopy(base)
         for k, v in overrides.items():
             if k == "add_caps":
@@ -1792,6 +2256,12 @@ class SandboxManager:
                 base_caps = set(merged.get("add_caps", []))
                 ovr_caps = set(v)
                 merged["add_caps"] = list(base_caps.union(ovr_caps))
+            elif v is None and k in _NONE_IS_SENTINEL_FIELDS:
+                # None means 'defer to image default' — do not overwrite an
+                # existing AI/drift-recommended value in the base.
+                # Only write None if the field is not already set.
+                if k not in merged:
+                    merged[k] = None
             else:
                 merged[k] = v
         return merged
@@ -2353,7 +2823,14 @@ class SandboxManager:
                 probe_msg = "Healthy (Running, no logs yet)"
                 details.append("Log Check: Pod Running+Ready, startup logs pending")
             else:
-                return False, "No active ports or startup logs detected", details
+                # Pod is Running+Ready (K8s readiness probes confirmed it).
+                # No recognized startup keyword in logs, but this is a custom app.
+                # Returning False here would be a false negative — K8s has already
+                # validated the TCP socket is open (our injected readiness probe).
+                # Treat it as healthy with a custom startup log; the operator can
+                # inspect the full logs if they need to validate further.
+                probe_msg = "Healthy (Custom startup log)"
+                details.append("Log Check: Pod Running+Ready; custom startup log detected (no standard keyword found)")
         else:
             if any(kw in logs for kw in startup_keywords):
                 probe_msg = "Healthy (Log Heartbeat)"
@@ -2526,11 +3003,10 @@ class SandboxManager:
             return False, "DEPENDENCY_NOT_READY (retry loop — possible dependency wait)"
 
         # ── KUBERNETES EVENT ANALYSIS ─────────────────────────────────────────
-        # Events are fetched separately and merged into the diagnosis.
-        # They catch failures that are invisible in container logs.
-        if pod_context:
-            events = self.get_pod_events(pod_name=logs[:0] or "", namespace=None)
-            # Note: caller should pass events in; this fallback uses context
+        # Events are fetched by the caller (monitor_health) and passed via
+        # pod_context. Do NOT call get_pod_events here with an empty pod_name —
+        # that produces a malformed field_selector query and returns garbage.
+        # (Previously: logs[:0] was always "", causing API errors.)
 
         return True, "Healthy"
 
@@ -2699,6 +3175,7 @@ class SandboxManager:
 
                 # ── POLICY VIOLATIONS → BLOCK ─────────────────────────────────
                 _policy_signals = [
+                    # Standard Kubernetes / PSA signals
                     "admission webhook",   # OPA / Kyverno webhook denied it
                     "denied",              # explicit deny
                     "violat",              # "violates policy"
@@ -2708,6 +3185,17 @@ class SandboxManager:
                     "privileged",          # PSA privileged block
                     "policy",              # generic policy message
                     "security",            # generic security message
+                    # Gatekeeper / OPA Constraint Framework
+                    "constraint",          # ConstraintTemplate violation
+                    "rego",                # OPA Rego evaluation error
+                    "not allowed",         # Gatekeeper deny message
+                    # Kyverno
+                    "validation failed",   # Kyverno validation rule
+                    "must not",            # Kyverno message pattern
+                    "cannot",              # Kyverno deny pattern
+                    # Generic custom webhooks
+                    "rejected by",         # Custom webhook rejection prefix
+                    "blocked",             # Custom webhook block message
                 ]
                 if any(sig in err_lower for sig in _policy_signals):
                     return False, f"Admission rejected: {err[:300]}"
@@ -2742,12 +3230,16 @@ class SandboxManager:
                 tail_lines=200, 
                 previous=use_previous
             )
+            if not logs:
+                events = self.get_pod_events(pod_name, self.sandbox_ns)
+                if events:
+                    return f"[EVENTS-FALLBACK] No container logs. Pod Events:\n" + "\n".join(events)
             return logs if logs else ""
         except Exception as e:
-            try:
-                return self.v1.read_namespaced_pod_log(pod_name, self.sandbox_ns, tail_lines=200)
-            except:
-                return ""
+            events = self.get_pod_events(pod_name, self.sandbox_ns)
+            if events:
+                return f"[EVENTS-FALLBACK] No container logs. Pod Events:\n" + "\n".join(events)
+            return ""
 
     def cleanup_sandbox(self, pod_name):
         ops = [

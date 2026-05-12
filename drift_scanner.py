@@ -208,20 +208,21 @@ def run_scan(verbose=False):
         pod_detections = {}
         for task in pending_remediations:
             ns = task['ns']
-            # Improved pod name extraction
-            v0 = task['violations'][0]
-            if " (via " in v0:
-                res_name = v0.split(' (')[0].split('/')[-1]
-            else:
-                res_name = v0.split('/')[-1].split(' ')[0]
-            
-            key = (ns, res_name)
-            if key not in pod_detections:
-                pod_detections[key] = {"drifts": [], "violations": []}
-            
-            if task['uc']['id'] not in pod_detections[key]["drifts"]:
-                pod_detections[key]["drifts"].append(task['uc']['id'])
-            pod_detections[key]["violations"].extend(task['violations'])
+            for v in task['violations']:
+                # Improved pod name extraction
+                if " (via " in v:
+                    res_name = v.split(' (')[0].split('/')[-1]
+                else:
+                    res_name = v.split('/')[-1].split(' ')[0]
+                
+                key = (ns, res_name)
+                if key not in pod_detections:
+                    pod_detections[key] = {"drifts": [], "violations": []}
+                
+                if task['uc']['id'] not in pod_detections[key]["drifts"]:
+                    pod_detections[key]["drifts"].append(task['uc']['id'])
+                if v not in pod_detections[key]["violations"]:
+                    pod_detections[key]["violations"].append(v)
 
         for (ns, pod), data in pod_detections.items():
             initial_summary.append({
