@@ -53,12 +53,18 @@ def log_drift(namespace, uc_id, desc, resource_name):
     timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
     
     # Check if there is an active exception
-    response = risk_table.scan(
-        FilterExpression=Attr('uc_id').eq(uc_id) & Attr('namespace').eq(namespace) & Attr('status').eq('ACTIVE')
-    )
-    
-    items = response.get('Items', [])
-    has_active_exception = len(items) > 0
+    has_active_exception = False
+    try:
+        response = risk_table.scan(
+            FilterExpression=Attr('uc_id').eq(uc_id) & Attr('namespace').eq(namespace) & Attr('status').eq('ACTIVE')
+        )
+        items = response.get('Items', [])
+        has_active_exception = len(items) > 0
+    except Exception:
+        if VERBOSE:
+            print(f"  [!] DynamoDB timeout in log_drift — falling back to standard remediation")
+        items = []
+        has_active_exception = False
     
     # NEW: If exception is marked for rollback (expired), we IGNORE it and remediate
     if has_active_exception:
@@ -145,12 +151,16 @@ def apply_verified_fix(drift_id, namespace, resource_name, suggested_fix_json):
 def check_pending_fixes():
     if VERBOSE:
         print("Checking for pending verified fixes...")
-    response = drift_table.scan(
-        FilterExpression=Attr('status').eq('APPLY_PENDING')
-    )
-    items = response.get('Items', [])
-    for item in items:
-        apply_verified_fix(item['drift_id'], item['namespace'], item['resource_name'], item['suggested_fix'])
+    try:
+        response = drift_table.scan(
+            FilterExpression=Attr('status').eq('APPLY_PENDING')
+        )
+        items = response.get('Items', [])
+        for item in items:
+            apply_verified_fix(item['drift_id'], item['namespace'], item['resource_name'], item['suggested_fix'])
+    except Exception:
+        if VERBOSE:
+            print("  [!] DynamoDB timeout in check_pending_fixes — skipping")
 
 def _run_consolidated(analyzer, ns, res_name, ucs, drift_ids):
     # REMOVED CAPTURE BLOCK: We need full visibility into the iterative remediation logic.
