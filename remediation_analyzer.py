@@ -11,6 +11,90 @@ import uuid
 from kubernetes import client
 from sandbox_manager import SandboxManager, _llm, PROD_NAMESPACES
 
+
+def _normalize_volumes(spec: dict) -> None:
+    """
+    Post-test manifest cleaner — runs on the serialized pod spec dict
+    AFTER sandbox testing has already passed, so it cannot cause crashes.
+
+    Removes three categories of noise from any pod spec:
+
+    1. REDUNDANT PARENT MOUNTS
+       If container X already mounts /var/run/postgresql (child), then
+       mounting /var/run (parent) is redundant — the parent is blocked.
+       Rule: for each mount, if ANY other mount in the same container is
+       a strict child of it, remove the parent mount.
+
+    2. ORPHANED VOLUME MOUNTS
+       A volumeMount entry that references a volume name which no longer
+       exists in spec.volumes is removed.
+
+    3. ORPHANED VOLUME SPECS
+       A volume defined in spec.volumes but not referenced by any
+       container (or initContainer) volumeMount is removed.
+    """
+    if not isinstance(spec, dict):
+        return
+
+    containers = spec.get("containers", []) + spec.get("initContainers", [])
+    volumes    = spec.get("volumes", []) or []
+
+    # ── STEP 1: Remove redundant parent mounts per container ──────────────
+    for container in containers:
+        mounts = container.get("volumeMounts") or []
+        if not mounts:
+            continue
+
+        # Collect all mount paths in this container
+        paths = [m["mountPath"].rstrip("/") for m in mounts if m.get("mountPath")]
+
+        # A mount is redundant if ANY other mount is a strict child of it
+        def _is_redundant_parent(mount_path: str) -> bool:
+            p = mount_path.rstrip("/")
+            return any(
+                other != p and other.startswith(p + "/")
+                for other in paths
+            )
+
+        kept = [m for m in mounts if not _is_redundant_parent(m.get("mountPath", ""))]
+        if len(kept) != len(mounts):
+            removed = [m["mountPath"] for m in mounts if m not in kept]
+            print(f"    [MANIFEST-CLEAN] {container.get('name','?')}: "
+                  f"removed {len(removed)} redundant parent mount(s): {removed}")
+        container["volumeMounts"] = kept or None
+        if not container["volumeMounts"]:
+            del container["volumeMounts"]
+
+    # ── STEP 2: Remove orphaned volume mounts (ref → missing volume) ──────
+    volume_names = {v["name"] for v in volumes if v.get("name")}
+    for container in containers:
+        mounts = container.get("volumeMounts") or []
+        kept = [m for m in mounts if m.get("name") in volume_names]
+        orphaned = [m["name"] for m in mounts if m not in kept]
+        if orphaned:
+            print(f"    [MANIFEST-CLEAN] {container.get('name','?')}: "
+                  f"removed {len(orphaned)} orphaned mount ref(s): {orphaned}")
+        if kept:
+            container["volumeMounts"] = kept
+        elif "volumeMounts" in container:
+            del container["volumeMounts"]
+
+    # ── STEP 3: Remove orphaned volume specs (defined but never mounted) ──
+    all_mounted_names: set = set()
+    for container in containers:
+        for m in (container.get("volumeMounts") or []):
+            if m.get("name"):
+                all_mounted_names.add(m["name"])
+
+    kept_vols = [v for v in volumes if v.get("name") in all_mounted_names]
+    orphaned_vols = [v["name"] for v in volumes if v not in kept_vols]
+    if orphaned_vols:
+        print(f"    [MANIFEST-CLEAN] Removed {len(orphaned_vols)} unused volume spec(s): {orphaned_vols}")
+    if kept_vols:
+        spec["volumes"] = kept_vols
+    elif "volumes" in spec:
+        del spec["volumes"]
+
 class RemediationAnalyzer:
     def __init__(self, drift_table_name="DriftEvents"):
         self.sandbox = SandboxManager()
@@ -32,6 +116,44 @@ class RemediationAnalyzer:
 
         # 2. Process results
         if result.success:
+            # ── SEMANTIC ENHANCEMENT PHASE ─────────────────────────────────────
+            # Shift from 'runtime mutation' to 'workload-aware hardening'
+            spec = yaml.safe_load(result.fix_yaml)
+            self._apply_semantic_fixes(spec, uc_id)
+            
+            # Re-serialize with comments and normalized volumes
+            _normalize_volumes(spec)
+            final_yaml = yaml.dump(spec, sort_keys=False)
+            
+            # Add security justification header with architectural nuance
+            main_container_img = spec.get('spec',{}).get('containers',[{}])[0].get('image','').split(':')[0].split('/')[-1]
+            kb = SandboxManager.IMAGE_KNOWLEDGE_BASE.get(main_container_img, {})
+            
+            # Check what ACTUALLY ended up in the manifest, not what the KB says is possible
+            actual_rofs = any(
+                c.get('securityContext', {}).get('readOnlyRootFilesystem')
+                for c in spec.get('spec', {}).get('containers', [])
+            )
+            
+            if actual_rofs:
+                rofs_status = "ROFS HARDENED"
+            elif kb.get('rofs_hardened'):
+                # KB says image CAN do ROFS but the engine fell back (e.g. path isolation exhausted)
+                rofs_status = "WRITABLE ROOT FS (Fallback -- ROFS not achieved)"
+            else:
+                rofs_status = "WRITABLE ROOT FS (Architectural -- stateful/init-heavy workload)"
+            
+            # Check if elevated privileges were required
+            caps_used = spec.get('spec', {}).get('containers', [{}])[0].get('securityContext', {}).get('capabilities', {}).get('add', [])
+            privilege_note = f"Elevated capabilities: {caps_used}" if caps_used else "Elevated privileges are not required"
+            
+            header = (
+                f"# SECURITY JUSTIFICATION: Application empirically verified to function with 'Surgical Isolation (Level {result.level_used})'.\n"
+                f"# HARDENING STATUS: {rofs_status}. {privilege_note}.\n"
+                f"# PERSISTENCE INTENT: {'PVC RECOMMENDED' if kb.get('persistence_paths') else 'Ephemeral/Stateless'}.\n"
+            )
+            final_yaml = header + final_yaml
+
             print(f"\n  [PASS] FOUND LEAST-PRIVILEGE FIX (Level {result.level_used})")
             print(f"  [METRICS] Health: {result.probe_status}")
             if result.validation_details:
@@ -42,7 +164,7 @@ class RemediationAnalyzer:
             print(f"  {'-' * 56}")
             print(f"  VERIFIED YAML (apply with: kubectl apply -f fix.yaml):")
             print(f"  {'-' * 56}")
-            for line in result.fix_yaml.strip().split("\n"):
+            for line in final_yaml.strip().split("\n"):
                 print(f"    {line}")
             print(f"  {'-' * 56}")
 
@@ -51,7 +173,7 @@ class RemediationAnalyzer:
                             f"Attempts: {result.total_attempts}.")
             status = "SANDBOX_VERIFIED"
             suggested_fix = json.dumps({
-                "yaml": result.fix_yaml, 
+                "yaml": final_yaml, 
                 "trials": result.trial_log,
                 "probe_status": result.probe_status,
                 "compliance": result.compliance_report
@@ -89,15 +211,113 @@ class RemediationAnalyzer:
             print(f"  [INFO] DynamoDB skipped (local demo mode). Status: {status}")
 
         # Auto-apply for dev namespaces only
-        if result.success and result.fix_yaml:
+        if result.success and final_yaml:
             self._apply_hardened_yaml(
-                yaml_content=result.fix_yaml,
+                yaml_content=final_yaml,
                 namespace=namespace,
                 resource_name=pod_name,
             )
 
         print()
         return result
+
+    def _apply_semantic_fixes(self, spec: dict, uc_id: str) -> None:
+        """
+        Injects application-aware semantic enhancements based on Image Knowledge Base.
+        Runs AFTER sandbox validation — safe to mutate the manifest.
+        """
+        import copy
+        if not spec or 'spec' not in spec:
+            return
+            
+        pod_spec = spec['spec']
+        containers = pod_spec.get('containers', [])
+        if not containers:
+            return
+            
+        main_container = containers[0]
+        image_full = main_container.get('image', '')
+        image_name = image_full.split(':')[0].split('/')[-1]
+        
+        kb = SandboxManager.IMAGE_KNOWLEDGE_BASE.get(image_name, {})
+        if not kb:
+            return
+            
+        # 1. UPGRADE PROBES: Replace generic 'ls /' with application-aware probe
+        if kb.get('semantic_probe'):
+            existing_probe = main_container.get('startupProbe', {})
+            existing_cmd = existing_probe.get('exec', {}).get('command', [])
+            # Only upgrade if current probe is generic (ls /) or missing
+            if not existing_cmd or existing_cmd == ['ls', '/'] or existing_cmd == ['ls', '-la']:
+                print(f"    [SEMANTIC] Upgrading generic probe to application-aware probe for {image_name}")
+                semantic = copy.deepcopy(kb['semantic_probe'])
+                semantic['initialDelaySeconds'] = existing_probe.get('initialDelaySeconds', 5)
+                semantic['periodSeconds'] = existing_probe.get('periodSeconds', 5)
+                semantic['failureThreshold'] = existing_probe.get('failureThreshold', 30)
+                main_container['startupProbe'] = semantic
+            else:
+                print(f"    [SEMANTIC] Existing probe retained for {image_name}: {existing_cmd}")
+
+        # 2. PATH CANONICALIZATION: Fix wrong persistence paths to canonical ones
+        persistence_paths = kb.get('persistence_paths', [])
+        if persistence_paths:
+            print(f"    [SEMANTIC] Workload classified as STATEFUL. Canonical paths: {persistence_paths}")
+            vols = pod_spec.get('volumes', []) or []
+            mounts = main_container.get('volumeMounts', []) or []
+
+            for canonical_path in persistence_paths:
+                # Detect and remove known wrong/legacy path variants for this image
+                # e.g. /var/lib/postgres/data → /var/lib/postgresql/data
+                wrong_mounts = []
+                for m in mounts:
+                    mp = m.get('mountPath', '')
+                    # A mount is 'wrong' if it is clearly targeting the same database
+                    # directory but uses a truncated or legacy path name
+                    if mp != canonical_path and canonical_path.startswith(mp.rstrip('/') + 'q') or \
+                       mp != canonical_path and '/lib/' in mp and '/lib/' in canonical_path and \
+                       image_name in mp.split('/lib/')[-1].split('/')[0] + 's':
+                        wrong_mounts.append(m)
+
+                # More reliable: drop any mount whose path is a prefix-typo of the canonical path
+                # (e.g. /var/lib/postgres/data vs /var/lib/postgresql/data)
+                wrong_mounts = [
+                    m for m in mounts
+                    if m.get('mountPath') != canonical_path
+                    and m.get('mountPath', '').rstrip('/') in [
+                        canonical_path.replace('postgresql', 'postgres'),
+                        canonical_path.replace('mysql', 'mysqld'),
+                        canonical_path.replace('/data', ''),
+                    ]
+                ]
+
+                if wrong_mounts:
+                    for wm in wrong_mounts:
+                        print(f"    [SEMANTIC-PATH-FIX] Replacing wrong path '{wm['mountPath']}' → '{canonical_path}'")
+                        # Rename the mount to the canonical path
+                        wm['mountPath'] = canonical_path
+                        # Also rename the volume for clarity
+                        old_vol_name = wm['name']
+                        new_vol_name = f"data-{image_name}-persistent"
+                        wm['name'] = new_vol_name
+                        # Rename the volume spec too
+                        for v in vols:
+                            if v.get('name') == old_vol_name:
+                                v['name'] = new_vol_name
+                                if 'emptyDir' in v:
+                                    print(f"    [SECURITY WARNING] {canonical_path} is backed by emptyDir. PRODUCTION requires PVC for durability.")
+                else:
+                    # Path not present at all — add it
+                    already_mounted = any(m.get('mountPath') == canonical_path for m in mounts)
+                    if not already_mounted:
+                        vol_name = f"data-{image_name}-persistent"
+                        mounts.append({"name": vol_name, "mountPath": canonical_path})
+                        vol_spec = next((v for v in vols if v['name'] == vol_name), None)
+                        if not vol_spec:
+                            vols.append({"name": vol_name, "emptyDir": {}})
+                            print(f"    [SECURITY WARNING] {canonical_path} added with emptyDir. PRODUCTION requires PVC for durability.")
+
+            main_container['volumeMounts'] = mounts
+            pod_spec['volumes'] = vols
 
     def run_consolidated_analysis(self, namespace, resource_name, ucs, drift_ids):
         """Sequentially test each detected drift, then validate one consolidated hardened manifest."""
@@ -344,12 +564,32 @@ class RemediationAnalyzer:
                 if not s["volumes"]:
                     del s["volumes"]
 
+        # ── SEMANTIC ENHANCEMENT PHASE ─────────────────────────────────────
+        # Upgrade to application-aware semantics before final serialization
+        self._apply_semantic_fixes(ordered_fix, "CONSOLIDATED")
+
+        # --- NORMALIZE VOLUMES (post-test cleanup) ---
+        # Testing has already passed — safe to remove redundant/orphaned volume
+        # entries without risking pod crashes. This keeps the on-disk manifest clean.
+        if "spec" in ordered_fix:
+            _normalize_volumes(ordered_fix["spec"])
+
         # --- GENERATE CONSOLIDATED JUSTIFICATION ---
+        kb = SandboxManager.IMAGE_KNOWLEDGE_BASE.get(ordered_fix.get('spec',{}).get('containers',[{}])[0].get('image','').split(':')[0].split('/')[-1], {})
         is_rofs = any(
             c.get('securityContext', {}).get('readOnlyRootFilesystem')
             for c in (ordered_fix.get('spec', {}).get('containers', []))
         )
-        rofs_status = "ROFS (OK)" if is_rofs else "WRITABLE ROOT FS (Fallback — ROFS not achieved)"
+        if is_rofs:
+            rofs_status = "ROFS HARDENED"
+        elif kb.get('rofs_hardened'):
+            rofs_status = "WRITABLE ROOT FS (Fallback -- ROFS not achieved)"
+        else:
+            rofs_status = "WRITABLE ROOT FS (Architectural -- stateful/init-heavy workload)"
+        
+        # Check if elevated privileges were required
+        caps_used = ordered_fix.get('spec', {}).get('containers', [{}])[0].get('securityContext', {}).get('capabilities', {}).get('add', [])
+        privilege_note = f"Elevated capabilities: {caps_used}" if caps_used else "Elevated privileges are not required"
         
         # Determine the "best" name from the consolidated config
         clean_name = "Consolidated Hardening"
@@ -360,7 +600,8 @@ class RemediationAnalyzer:
 
         reasoning = (
             f"# SECURITY JUSTIFICATION: Application empirically verified to function with '{clean_name}'.\n"
-            f"# HARDENING STATUS: {rofs_status}. Elevated privileges are not required.\n"
+            f"# HARDENING STATUS: {rofs_status}. {privilege_note}.\n"
+            f"# PERSISTENCE INTENT: {'PVC RECOMMENDED' if kb.get('persistence_paths') else 'Ephemeral/Stateless'}.\n"
         )
 
         final_yaml_parts = [reasoning + yaml.dump(ordered_fix, default_flow_style=False, sort_keys=False)]

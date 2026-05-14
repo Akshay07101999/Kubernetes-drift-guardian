@@ -48,6 +48,18 @@ class LLMClient:
                          # within the same scan session (was 60s: too long for 50-pod scans)
     _FAIL_THRESH  = 5    # consecutive failures before tripping
 
+    # --- SEMANTIC PATH CLASSIFICATION ---
+    # These paths represent Platform Interfaces or Protected Metadata.
+    # The engine is FORBIDDEN from synthesizing writable mounts here.
+    _PROTECTED_INFRA_PATHS = [
+        "/var/run/secrets/kubernetes.io",
+        "/var/run/secrets/eks.amazonaws.com",
+        "/var/run/secrets/azure",
+        "/proc",
+        "/sys",
+        "/dev"
+    ]
+
     def __init__(self):
         self._timeout          = self._INITIAL_TMO
         self._response_times: List[float] = []
@@ -201,47 +213,64 @@ class SandboxManager:
     #   min_level_reason - why levels below min_level always fail
     IMAGE_KNOWLEDGE_BASE = {
         "nginx": {
-            "writable_paths": ["/var/cache/nginx", "/var/run", "/run", "/var/log/nginx", "/tmp"],
-            "min_level": 4,   # Level 4 = NET_BIND_SERVICE (port 80 requires it as non-root)
+            "writable_paths": ["/var/cache/nginx", "/var/run/nginx", "/run", "/var/log/nginx", "/tmp"],
+            "min_level": 4,
             "min_level_reason": "Nginx binds port 80; requires NET_BIND_SERVICE as UID 1000",
+            "rofs_hardened": True,
+            "semantic_probe": {"tcpSocket": {"port": 80}}
         },
         "apache": {
             "writable_paths": ["/var/run/apache2", "/var/log/apache2", "/tmp"],
             "min_level": 4,
             "min_level_reason": "Apache binds port 80/443; requires NET_BIND_SERVICE as UID 1000",
+            "rofs_hardened": True
         },
         "httpd": {
             "writable_paths": ["/usr/local/apache2/logs", "/tmp"],
             "min_level": 4,
             "min_level_reason": "httpd binds port 80; requires NET_BIND_SERVICE as UID 1000",
+            "rofs_hardened": True
         },
         "redis": {
             "writable_paths": ["/data", "/var/run/redis", "/tmp"],
-            "min_level": 2,   # Level 2 = CHOWN+FOWNER (redis chowns its data dir)
+            "persistence_paths": ["/data"],
+            "min_level": 2,
             "min_level_reason": "Redis chowns /data at startup; requires CHOWN/FOWNER",
+            "rofs_hardened": True,
+            "semantic_probe": {"exec": {"command": ["redis-cli", "ping"]}}
         },
         "postgres": {
             "writable_paths": [
-                "/var/run/postgresql", "/var/lib/postgresql/data", "/tmp",
-                "/var/log/postgresql", "/var/cache/postgresql", "/run", "/var/run"
+                "/var/run/postgresql", "/tmp",
+                "/var/log/postgresql", "/var/cache/postgresql",
             ],
+            "persistence_paths": ["/var/lib/postgresql/data"],
             "min_level": 1,
             "min_level_reason": "Postgres requires its default UID (999); avoid forcing UID 1000 or root.",
+            "rofs_hardened": False,  # LEGITIMATE FALLBACK: Postgres initialization requires broad writable surfaces
+            "semantic_probe": {"exec": {"command": ["pg_isready", "-U", "postgres"]}}
         },
         "mysql": {
-            "writable_paths": ["/var/run/mysqld", "/tmp"],
+            "writable_paths": ["/var/run/mysqld", "/tmp", "/var/lib/mysql"],
+            "persistence_paths": ["/var/lib/mysql"],
             "min_level": 10,
             "min_level_reason": "MySQL requires its default UID; forced UID 1000 fails at startup.",
+            "rofs_hardened": False,
+            "semantic_probe": {"exec": {"command": ["mysqladmin", "ping"]}}
         },
         "mariadb": {
-            "writable_paths": ["/var/run/mysqld", "/tmp"],
+            "writable_paths": ["/var/run/mysqld", "/tmp", "/var/lib/mysql"],
+            "persistence_paths": ["/var/lib/mysql"],
             "min_level": 10,
             "min_level_reason": "MariaDB requires its default UID; forced UID 1000 fails at startup.",
+            "rofs_hardened": False
         },
         "mongodb": {
             "writable_paths": ["/data/db", "/data/configdb", "/var/run/mongodb", "/tmp"],
+            "persistence_paths": ["/data/db"],
             "min_level": 11,
             "min_level_reason": "MongoDB entrypoint runs as root to chown /data/db; requires runAsUser:0 (Level 11)",
+            "rofs_hardened": False
         },
         "mongo": {
             # Intentionally shorter path list than 'mongodb' to produce a different
@@ -460,6 +489,10 @@ class SandboxManager:
         "/var/run/containerd",    # containerd runtime socket
         "/var/run/crio",          # CRI-O runtime socket
         "/run/containerd",        # alternate containerd path
+        "/var/run/secrets",       # Kubernetes ServiceAccount tokens & cloud provider credentials
+                                  # These are PLATFORM INTERFACES, not app runtime requirements.
+                                  # Synthesizing an emptyDir here creates a fake token directory
+                                  # that breaks the "fail-closed" contract of automountServiceAccountToken: false.
         "/proc",                  # host process tree — full kernel visibility
         "/sys",                   # kernel sysfs — hardware/kernel manipulation
         "/dev",                   # host devices — raw block access
@@ -1184,6 +1217,34 @@ class SandboxManager:
                     continue
             if p not in drift_patches:
                 drift_patches.append(p)
+
+        # ── ROFS CONVERGENCE: Force ROFS=True for known-compatible images ────────
+        # The UC-01 ladder has ROFS=True ONLY at Level 0. When the KB min_level
+        # pushes the starting level past 0 (e.g. nginx min_level=4 for NET_BIND_SERVICE),
+        # ROFS is never tested — the manifest regresses to WRITABLE ROOT FS.
+        #
+        # Fix: If the KB declares rofs_hardened=True, we inject ROFS into drift_overrides.
+        # This is an ORTHOGONAL axis — it combines with whatever capability the ladder
+        # level provides (e.g. Level 4 + ROFS=True + isolated writable paths).
+        #
+        # Pre-load KB writable_paths so the sandbox has all isolation mounts ready
+        # BEFORE ROFS is tested, preventing the first attempt from failing on a
+        # known-writable path and triggering an unnecessary level escalation.
+        _rofs_forced = False
+        if kb_info.get("rofs_hardened") and uc_id in ("UC-01", "UC-05"):
+            print(f"    [ROFS-CONVERGE] KB declares {img_base_kb} as ROFS-compatible. "
+                  f"Forcing readOnlyRootFilesystem: true as drift override.")
+            drift_overrides["readOnlyRootFilesystem"] = True
+            _rofs_forced = True
+
+            # Pre-load ALL known writable paths as drift patches so ROFS has a
+            # fighting chance on the first sandbox attempt.
+            for wp in kb_info.get("writable_paths", []):
+                _wp_patch = {"type": "volume", "mountPath": wp}
+                if _wp_patch not in drift_patches:
+                    drift_patches.append(_wp_patch)
+                    print(f"    [ROFS-CONVERGE] Pre-loading KB writable path: {wp}")
+
         
         # 4. ITERATIVE ESCALATION LOOP
         total_levels = len(ladder)
@@ -1420,7 +1481,9 @@ class SandboxManager:
                         
                         session_patches.append(patch)
                         llm_arch_attempts += 1
-                        trial_log.append(f"Level {current_level} retry: Architectural fix applied ({patch.get('type')})")
+                        trial_log.append(f"Level {current_level} retry: Architectural isolation applied ({patch.get('mountPath')})")
+                        # CONVERGENCE FIX: Do NOT increment current_level. 
+                        # Retry the SAME security level with the new isolation.
                         continue
 
                 # BUG-4 FIX: _get_surgical_escalation was dead code — it lived after
@@ -1452,6 +1515,25 @@ class SandboxManager:
                                         session_patches.append(patch_obj)
                             trial_log.append(f"Level {current_level} retry: Surgical escalation applied from Level {current_level+1}")
                             continue
+
+                # ── ROFS RELAXATION GATE ──────────────────────────────────────
+                # If ROFS was forced by the KB (rofs_hardened=True) but this level
+                # still fails AFTER path isolation attempts are exhausted, relax
+                # ROFS to False and retry the SAME level. This gives the current
+                # capability set one more chance without ROFS before escalating.
+                if _rofs_forced and drift_overrides.get("readOnlyRootFilesystem") is True:
+                    is_rofs_failure = any(x in logs.lower() for x in [
+                        "read-only", "erofs", "read only file system",
+                        "cannot create directory", "cannot open"
+                    ])
+                    if is_rofs_failure and llm_arch_attempts >= 2:
+                        print(f"    [ROFS-RELAX] ROFS forced by KB but path isolation exhausted at Level {current_level}. "
+                              f"Relaxing to writable FS and retrying same level...")
+                        drift_overrides["readOnlyRootFilesystem"] = False
+                        _rofs_forced = False  # Don't retry relaxation again
+                        llm_arch_attempts = 0  # Reset arch attempts for the writable-FS retry
+                        trial_log.append(f"Level {current_level} retry: ROFS relaxed to writable FS")
+                        continue
 
                 # Default: Move to next level baseline
                 trial_log.append(f"Level {current_level} failed: {reason}")
@@ -2232,19 +2314,12 @@ class SandboxManager:
                     if old_img in container.image:
                         container.image = new_img
 
-            # Tmpfs Mounts — volumes are pod-level (add once), mounts are per-container
+            # Tmpfs Mounts — route through _register_emptydir for consistent naming,
+            # dedup, and parent/child conflict resolution. This replaces the old
+            # opaque tmpfs-{idx} loop that bypassed all volume guards.
             if "tmpfs_mounts" in config:
-                if not new_spec.volumes:
-                    new_spec.volumes = []
-                if not container.volume_mounts:
-                    container.volume_mounts = []
-                for idx, path in enumerate(config["tmpfs_mounts"]):
-                    vol_name = f"tmpfs-{idx}"
-                    # Only add the volume spec once (it's pod-level, not per-container)
-                    if not any(v.name == vol_name for v in new_spec.volumes):
-                        new_spec.volumes.append(client.V1Volume(name=vol_name, empty_dir=client.V1EmptyDirVolumeSource()))
-                    if not any(m.mount_path == path for m in container.volume_mounts):
-                        container.volume_mounts.append(client.V1VolumeMount(name=vol_name, mount_path=path))
+                for path in config["tmpfs_mounts"]:
+                    self._register_emptydir(new_spec, container, path)
 
             # Hostpath Mounts — same pattern: volumes added once, mounts per-container
             if "hostpath_mounts" in config:
@@ -2578,34 +2653,56 @@ class SandboxManager:
                 patches = resp.get("patches", [])
                 for p in patches:
                     if p.get("type") != "jump" and p not in active_patches:
+                        # SEMANTIC GUARDRAIL: Refuse to synthesize platform paths
+                        _p_path = p.get("mountPath", "")
+                        if any(_p_path.startswith(inf) for inf in self._PROTECTED_INFRA_PATHS):
+                            print(f"    [SEMANTIC-GUARD] Rejecting AI suggestion for infrastructure path: {_p_path}")
+                            continue
                         print(f"    [AI-ARCH] LLM architectural patch: {p}")
                         return p
         except Exception as _e:
             print(f"    [AI-ARCH] LLM unavailable ({_e}), using heuristic fallback.")
 
-        # ── 2a. REGEX PATH EXTRACTOR (highest precision) ─────────────────────
+        # ── 2a. MULTI-PATH REGEX EXTRACTOR ───────────────────────────────────
+        # GAP-1 FIX: Extract ALL failing paths from the log in a single pass.
+        # Previously we returned on the first match, causing one sandbox re-deploy
+        # per failing path. Now we batch all unique paths so the caller can apply
+        # them all at once, dramatically reducing sandbox round-trips.
         if logs_lower:
             _path_patterns = [
                 r"cannot (?:create|open|write to|make) (?:directory\s+)?['\"]?(/[\w/._-]+)['\"]?",
                 r"(?:read.only|permission denied|erofs)[^:]*:\s*['\"]?(/[\w/._-]+)['\"]?",
                 r"['\"]?(/[\w/._-]+)['\"]?:?\s*(?:read.only file system|permission denied|erofs|no such file)",
             ]
+            # Collect ALL unique paths across all patterns
+            _all_extracted = []
             for pattern in _path_patterns:
-                m = re.search(pattern, logs_lower, re.IGNORECASE)
-                if m:
+                for m in re.finditer(pattern, logs_lower, re.IGNORECASE):
                     raw_path = m.group(1).rstrip("/") or "/"
                     mount_path = self._sanitize_mount_path(raw_path)
-                    if mount_path and mount_path != "/":
-                        patch = {"type": "volume", "mountPath": mount_path}
-                        if patch not in active_patches:
-                            print(f"    [AI-ARCH] Log-extracted path patch: emptyDir -> {mount_path}")
-                            return patch
-                        else:
-                            parent = "/".join(mount_path.rstrip("/").split("/")[:-1]) or "/tmp"
-                            parent_patch = {"type": "volume", "mountPath": parent}
-                            if parent_patch not in active_patches and parent != "/":
-                                print(f"    [AI-ARCH] Parent-escalation patch: emptyDir -> {parent}")
-                                return parent_patch
+                    if not mount_path or mount_path == "/":
+                        continue
+                    if any(mount_path.startswith(inf) for inf in self._PROTECTED_INFRA_PATHS):
+                        print(f"    [SEMANTIC-GUARD] Rejecting log-extracted infrastructure path: {mount_path}")
+                        continue
+                    if mount_path not in _all_extracted:
+                        _all_extracted.append(mount_path)
+
+            # Return the first NEW path not already patched (caller loop will call again for the rest)
+            for mount_path in _all_extracted:
+                patch = {"type": "volume", "mountPath": mount_path}
+                if patch not in active_patches:
+                    print(f"    [AI-ARCH] Multi-path extractor: emptyDir -> {mount_path} "
+                          f"({len(_all_extracted)} total paths found in logs)")
+                    return patch
+                # Try parent if exact path already patched
+                parent = "/".join(mount_path.rstrip("/").split("/")[:-1]) or "/tmp"
+                if any(parent.startswith(inf) for inf in self._PROTECTED_INFRA_PATHS):
+                    continue
+                parent_patch = {"type": "volume", "mountPath": parent}
+                if parent_patch not in active_patches and parent != "/":
+                    print(f"    [AI-ARCH] Parent-escalation patch: emptyDir -> {parent}")
+                    return parent_patch
 
         # ── 2b. KEYWORD HEURISTIC FALLBACK ───────────────────────────────────
         reason_upper = reason.upper().replace("-", " ").replace("_", " ")
@@ -2630,7 +2727,21 @@ class SandboxManager:
 
         # ── 2c. BLIND FALLBACK (Last Resort for ROFS) ────────────────────────
         if "FILESYSTEM_READONLY" in reason_upper or "READ ONLY" in logs_lower.upper():
-            # If we know it's ROFS but can't find the path, try /tmp as the most likely culprit
+            # ── GAP-2 FIX: Smart Blind Fallback ──────────────────────────────
+            # Before guessing /tmp, exhaust all KB-known writable_paths that
+            # haven't been patched yet. This avoids wasting a sandbox cycle when
+            # the KB already knows exactly what paths the app writes to.
+            img_name = (pod_context or {}).get("images", [""])[0].split(":")[0].split("/")[-1]
+            kb_info = self.IMAGE_KNOWLEDGE_BASE.get(img_name, {})
+            kb_paths = kb_info.get("writable_paths", [])
+            for kb_path in kb_paths:
+                kb_patch = {"type": "volume", "mountPath": kb_path}
+                if kb_patch not in active_patches:
+                    if not any(kb_path.startswith(inf) for inf in self._PROTECTED_INFRA_PATHS):
+                        print(f"    [AI-ARCH] Smart fallback: trying remaining KB path: {kb_path}")
+                        return kb_patch
+
+            # Final resort: /tmp is the most universally required scratch space
             fallback_path = "/tmp"
             patch = {"type": "volume", "mountPath": fallback_path}
             if patch not in active_patches:
@@ -3777,6 +3888,25 @@ class SandboxManager:
                 for c in (remediated_pod.spec.containers or [])
             )
             rofs_status = "ROFS (OK)" if is_rofs else "WRITABLE ROOT FS (Fallback — ROFS not achieved)"
+
+            # ── GAP-3 FIX: MANIFEST INTEGRITY AUDIT ──────────────────────────
+            # Cross-validate what the engine "promised" during the remediation loop
+            # (drift_overrides) against what was actually serialized in the final
+            # pod spec. Catches silent regressions where the header says "ROFS HARDENED"
+            # but the YAML container has readOnlyRootFilesystem: false.
+            _rofs_was_promised = config.get("readOnlyRootFilesystem", False)
+            if _rofs_was_promised and not is_rofs:
+                print(f"    [INTEGRITY-WARN] ROFS was promised by ladder/override "
+                      f"but NOT found in final serialized spec for '{pod_name}'. "
+                      f"Possible serialization drift — check _build_sandbox_pod logic.")
+            elif not _rofs_was_promised and is_rofs:
+                # This is actually a positive surprise (ROFS promoted during build)
+                print(f"    [INTEGRITY-INFO] ROFS was not in config but IS in final spec "
+                      f"for '{pod_name}'. Promoted by semantic enhancement.")
+            else:
+                print(f"    [INTEGRITY-OK] Manifest ROFS state consistent: {rofs_status}")
+            # ─────────────────────────────────────────────────────────────────
+
             reasoning = (
                 f"# SECURITY JUSTIFICATION: Application empirically verified to function with '{clean_name}'.\n"
                 f"# HARDENING STATUS: {rofs_status}. Elevated privileges are not required.\n"
@@ -4075,12 +4205,18 @@ class SandboxManager:
 
 
         # 3. ── CONFLICT CHECK ──
-        # If a parent path is already mounted, we don't need a new mount.
-        # If a child path is already mounted, it will be 'shadowed' by this parent.
+        # Two cases to prevent redundant mounts:
+        #   a) A parent is already mounted  → new child path is already covered, skip.
+        #   b) The new path is a parent of existing child mounts → child is more specific;
+        #      mounting the parent would shadow it AND create a redundant broader mount, skip.
         if not container.volume_mounts: container.volume_mounts = []
         for m in container.volume_mounts:
-            if path == m.mount_path or path.startswith(m.mount_path + "/"):
-                return # Path already covered by existing mount
+            # Case a: existing mount is a parent (or equal) of the new path
+            if path == m.mount_path or path.startswith(m.mount_path.rstrip('/') + '/'):
+                return  # Already covered by a parent/equal mount
+            # Case b: new path is a parent of an existing specific mount
+            if m.mount_path.startswith(path.rstrip('/') + '/'):
+                return  # A more specific child mount already exists — parent is redundant
 
         # 4. ── DETERMINISTIC NAMING (Path-Based) ──
         # Naming based on path allows multiple containers to share the same emptyDir

@@ -166,11 +166,14 @@ def _run_consolidated(analyzer, ns, res_name, ucs, drift_ids):
     # REMOVED CAPTURE BLOCK: We need full visibility into the iterative remediation logic.
     return analyzer.run_consolidated_analysis(ns, res_name, ucs, drift_ids)
 
-def run_scan(verbose=False):
+def run_scan(verbose=False, pod_filter=None, ns_filter=None):
     global VERBOSE
     VERBOSE = verbose or VERBOSE
 
-    print(f"\nDrift Guardian scan - {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    if pod_filter:
+        print(f"\nDrift Guardian targeted scan: {ns_filter or '*'}/{pod_filter} - {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    else:
+        print(f"\nDrift Guardian cluster scan - {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     try:
         config.load_kube_config(context="minikube")
     except Exception as e:
@@ -185,15 +188,30 @@ def run_scan(verbose=False):
     pending_remediations = []
     
     for ns in NAMESPACES:
+        if ns_filter and ns != ns_filter:
+            continue
         for uc in USE_CASES:
             try:
                 mod = importlib.import_module(uc['module'])
                 violations = mod.check(ns)
                 if violations:
-                    v_summary = ", ".join(violations)
-                    if len(v_summary) > 20: v_summary = v_summary[:17] + "..."
-                    audit_results[uc['id']][ns] = f"[DRIFT] {v_summary}"
-                    pending_remediations.append({'ns': ns, 'uc': uc, 'violations': violations})
+                    # Apply pod filter if provided
+                    if pod_filter:
+                        filtered_violations = []
+                        for v in violations:
+                            if " (via " in v:
+                                v_res = v.split(' (')[0].split('/')[-1]
+                            else:
+                                v_res = v.split('/')[-1].split(' ')[0]
+                            if v_res == pod_filter:
+                                filtered_violations.append(v)
+                        violations = filtered_violations
+                    
+                    if violations:
+                        v_summary = ", ".join(violations)
+                        if len(v_summary) > 20: v_summary = v_summary[:17] + "..."
+                        audit_results[uc['id']][ns] = f"[DRIFT] {v_summary}"
+                        pending_remediations.append({'ns': ns, 'uc': uc, 'violations': violations})
             except Exception as e:
                 print(f"  Error checking {uc['id']} in {ns}: {e}")
 
@@ -330,6 +348,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--watch', action='store_true', help='Run every 15 minutes')
     parser.add_argument('--verbose', action='store_true', help='Show sandbox trials and detailed verdict reports')
+    parser.add_argument('--pod', type=str, help='Filter scan to a single pod name')
+    parser.add_argument('--namespace', type=str, help='Filter scan to a specific namespace')
     args = parser.parse_args()
     
     # Ensure playbook path is resolvable
@@ -340,7 +360,7 @@ def main():
             run_scan(verbose=args.verbose)
             time.sleep(15 * 60)
     else:
-        run_scan(verbose=args.verbose)
+        run_scan(verbose=args.verbose, pod_filter=args.pod, ns_filter=args.namespace)
 
 if __name__ == "__main__":
     main()
