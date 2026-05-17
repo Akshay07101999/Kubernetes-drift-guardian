@@ -10,6 +10,7 @@ import uuid
 
 from kubernetes import client
 from sandbox_manager import SandboxManager, _llm, PROD_NAMESPACES
+from drift_kb import IMAGE_KNOWLEDGE_BASE, get_image_kb
 
 
 def _normalize_volumes(spec: dict) -> None:
@@ -45,18 +46,10 @@ def _normalize_volumes(spec: dict) -> None:
         if not mounts:
             continue
 
-        # Collect all mount paths in this container
-        paths = [m["mountPath"].rstrip("/") for m in mounts if m.get("mountPath")]
-
-        # A mount is redundant if ANY other mount is a strict child of it
-        def _is_redundant_parent(mount_path: str) -> bool:
-            p = mount_path.rstrip("/")
-            return any(
-                other != p and other.startswith(p + "/")
-                for other in paths
-            )
-
-        kept = [m for m in mounts if not _is_redundant_parent(m.get("mountPath", ""))]
+        # Disabled due to false-positive risk (e.g. /var/run needed by main app,
+        # /var/run/postgresql needed by DB). See issue #6.
+        kept = mounts
+        
         if len(kept) != len(mounts):
             removed = [m["mountPath"] for m in mounts if m not in kept]
             print(f"    [MANIFEST-CLEAN] {container.get('name','?')}: "
@@ -115,6 +108,7 @@ class RemediationAnalyzer:
         result = self.sandbox.run_iterative_remediation(pod_name, namespace, uc_id)
 
         # 2. Process results
+        final_yaml = ""
         if result.success:
             # ── SEMANTIC ENHANCEMENT PHASE ─────────────────────────────────────
             # Shift from 'runtime mutation' to 'workload-aware hardening'
@@ -126,8 +120,8 @@ class RemediationAnalyzer:
             final_yaml = yaml.dump(spec, sort_keys=False)
             
             # Add security justification header with architectural nuance
-            main_container_img = spec.get('spec',{}).get('containers',[{}])[0].get('image','').split(':')[0].split('/')[-1]
-            kb = SandboxManager.IMAGE_KNOWLEDGE_BASE.get(main_container_img, {})
+            main_container_img = spec.get('spec',{}).get('containers',[{}])[0].get('image','')
+            kb = get_image_kb(main_container_img)
             
             # Check what ACTUALLY ended up in the manifest, not what the KB says is possible
             actual_rofs = any(
@@ -234,12 +228,11 @@ class RemediationAnalyzer:
         containers = pod_spec.get('containers', [])
         if not containers:
             return
-            
         main_container = containers[0]
         image_full = main_container.get('image', '')
         image_name = image_full.split(':')[0].split('/')[-1]
         
-        kb = SandboxManager.IMAGE_KNOWLEDGE_BASE.get(image_name, {})
+        kb = get_image_kb(image_full)
         if not kb:
             return
             
@@ -266,49 +259,10 @@ class RemediationAnalyzer:
             mounts = main_container.get('volumeMounts', []) or []
 
             for canonical_path in persistence_paths:
-                # Detect and remove known wrong/legacy path variants for this image
-                # e.g. /var/lib/postgres/data → /var/lib/postgresql/data
-                wrong_mounts = []
-                for m in mounts:
-                    mp = m.get('mountPath', '')
-                    # A mount is 'wrong' if it is clearly targeting the same database
-                    # directory but uses a truncated or legacy path name
-                    if mp != canonical_path and canonical_path.startswith(mp.rstrip('/') + 'q') or \
-                       mp != canonical_path and '/lib/' in mp and '/lib/' in canonical_path and \
-                       image_name in mp.split('/lib/')[-1].split('/')[0] + 's':
-                        wrong_mounts.append(m)
-
-                # More reliable: drop any mount whose path is a prefix-typo of the canonical path
-                # (e.g. /var/lib/postgres/data vs /var/lib/postgresql/data)
-                wrong_mounts = [
-                    m for m in mounts
-                    if m.get('mountPath') != canonical_path
-                    and m.get('mountPath', '').rstrip('/') in [
-                        canonical_path.replace('postgresql', 'postgres'),
-                        canonical_path.replace('mysql', 'mysqld'),
-                        canonical_path.replace('/data', ''),
-                    ]
-                ]
-
-                if wrong_mounts:
-                    for wm in wrong_mounts:
-                        print(f"    [SEMANTIC-PATH-FIX] Replacing wrong path '{wm['mountPath']}' → '{canonical_path}'")
-                        # Rename the mount to the canonical path
-                        wm['mountPath'] = canonical_path
-                        # Also rename the volume for clarity
-                        old_vol_name = wm['name']
-                        new_vol_name = f"data-{image_name}-persistent"
-                        wm['name'] = new_vol_name
-                        # Rename the volume spec too
-                        for v in vols:
-                            if v.get('name') == old_vol_name:
-                                v['name'] = new_vol_name
-                                if 'emptyDir' in v:
-                                    print(f"    [SECURITY WARNING] {canonical_path} is backed by emptyDir. PRODUCTION requires PVC for durability.")
-                else:
-                    # Path not present at all — add it
-                    already_mounted = any(m.get('mountPath') == canonical_path for m in mounts)
-                    if not already_mounted:
+                # We only add the canonical path if it is completely missing.
+                # (Removed fragile typo-detection heuristics to prevent corrupting edge cases).
+                already_mounted = any(m.get('mountPath') == canonical_path for m in mounts)
+                if not already_mounted:
                         vol_name = f"data-{image_name}-persistent"
                         mounts.append({"name": vol_name, "mountPath": canonical_path})
                         vol_spec = next((v for v in vols if v['name'] == vol_name), None)
@@ -543,24 +497,40 @@ class RemediationAnalyzer:
 
         if "spec" in ordered_fix:
             s = ordered_fix["spec"]
+
+            # ── Strip sandbox-only pod-level fields ───────────────────────────
             for k in [
                 "nodeName", "serviceAccount", "serviceAccountName", "volumeName", "dnsPolicy",
                 "restartPolicy", "schedulerName", "terminationGracePeriodSeconds", "tolerations",
                 "enableServiceLinks", "preemptionPolicy", "priority"
             ]:
-                if k in s:
-                    del s[k]
-            if "containers" in s:
-                for c in s["containers"]:
-                    for ck in ["terminationMessagePath", "terminationMessagePolicy", "imagePullPolicy"]:
-                        if ck in c:
-                            del c[ck]
+                s.pop(k, None)
+
+            # ── Strip sandbox-only container-level fields ─────────────────────
+            _SANDBOX_ONLY_CONTAINER_FIELDS = [
+                # Probe overrides injected purely for sandbox timing — not production config
+                "readinessProbe", "startupProbe", "livenessProbe",
+                # Termination log redirect applied only under ROFS sandbox testing
+                "terminationMessagePath", "terminationMessagePolicy",
+                # imagePullPolicy forced to IfNotPresent to avoid sandbox rate limits
+                "imagePullPolicy",
+            ]
+            for container_list_key in ("containers", "initContainers"):
+                for c in s.get(container_list_key, []):
+                    for ck in _SANDBOX_ONLY_CONTAINER_FIELDS:
+                        c.pop(ck, None)
+                    # Strip empty resources block (no requests/limits set)
+                    if "resources" in c and c["resources"] in ({}, {"limits": {}, "requests": {}}, None):
+                        del c["resources"]
+                    # Strip kube-api-access auto-mount volume refs
                     if "volumeMounts" in c:
-                        c["volumeMounts"] = [m for m in c["volumeMounts"] if "kube-api-access" not in m["name"]]
+                        c["volumeMounts"] = [m for m in c["volumeMounts"] if "kube-api-access" not in m.get("name", "")]
                         if not c["volumeMounts"]:
                             del c["volumeMounts"]
+
+            # ── Strip kube-api-access volume specs ────────────────────────────
             if "volumes" in s:
-                s["volumes"] = [v for v in s["volumes"] if "kube-api-access" not in v["name"]]
+                s["volumes"] = [v for v in s["volumes"] if "kube-api-access" not in v.get("name", "")]
                 if not s["volumes"]:
                     del s["volumes"]
 
@@ -575,7 +545,8 @@ class RemediationAnalyzer:
             _normalize_volumes(ordered_fix["spec"])
 
         # --- GENERATE CONSOLIDATED JUSTIFICATION ---
-        kb = SandboxManager.IMAGE_KNOWLEDGE_BASE.get(ordered_fix.get('spec',{}).get('containers',[{}])[0].get('image','').split(':')[0].split('/')[-1], {})
+        main_img = ordered_fix.get('spec',{}).get('containers',[{}])[0].get('image','')
+        kb = get_image_kb(main_img)
         is_rofs = any(
             c.get('securityContext', {}).get('readOnlyRootFilesystem')
             for c in (ordered_fix.get('spec', {}).get('containers', []))

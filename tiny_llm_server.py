@@ -22,6 +22,47 @@ def _cache_set(key: str, value: dict):
         _CACHE.popitem(last=False)
     _CACHE[key] = value
 
+
+def _extract_json(raw_text: str) -> dict:
+    """
+    Robustly extract the FIRST valid JSON object from an LLM response.
+
+    Handles all known LLM output patterns without breaking other pods:
+      • Clean JSON                      → direct parse
+      • Markdown fences (```json...```) → stripped, then parsed
+      • Prose BEFORE the JSON           → scanner skips to first '{'
+      • Prose AFTER the JSON            → raw_decode stops at object end
+      • Multiple JSON objects            → only the FIRST is returned
+      • Extra whitespace / newlines      → handled natively by decoder
+
+    Raises ValueError if no valid JSON object is found anywhere in the text.
+    This is intentional: callers must route to their per-endpoint fallback.
+    """
+    # 1. Strip markdown code fences first (```json ... ``` or ``` ... ```)
+    text = re.sub(r'```(?:json)?\s*', '', raw_text).strip()
+
+    # 2. Fast path: the whole string is valid JSON
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    # 3. Walk character-by-character to find the first '{' that starts a
+    #    valid JSON object, then stop at the matching '}'.  raw_decode()
+    #    returns (object, end_index) and IGNORES everything after end_index
+    #    — this is the key difference from json.loads(), which raises
+    #    JSONDecodeError("Extra data") if anything follows the object.
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch == '{':
+            try:
+                obj, _ = decoder.raw_decode(text, i)
+                return obj
+            except json.JSONDecodeError:
+                continue  # not a valid start — keep scanning
+
+    raise ValueError(f"No valid JSON object found in LLM response (first 200 chars): {raw_text[:200]!r}")
+
 NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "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")
 if not NVIDIA_API_KEY:
     print("⚠  NVIDIA_API_KEY not set — LLM will use local rule-based fallback only")
@@ -594,14 +635,9 @@ async def suggest(request: SuggestRequest):
                 raw_text = resp.json()['choices'][0]['message']['content'].strip()
                 print(f"      > [NVIDIA] Raw Response (first 100 chars): {raw_text[:100]}...")
                 
-                # Robust JSON extraction: find the first '{' and last '}'
-                match = re.search(r'(\{.*\})', raw_text, re.DOTALL)
-                if not match:
-                    print(f"      > [NVIDIA ERROR] No JSON object found in response.")
-                    raise ValueError("No JSON object found")
-                    
-                text = match.group(1)
-                result = json.loads(text)
+                # Robust JSON extraction — immune to trailing prose, extra
+                # objects, and markdown fences across ALL endpoints.
+                result = _extract_json(raw_text)
                 print(f"      > [NVIDIA] Suggest OK")
                 break
             except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError, ValueError, json.JSONDecodeError) as e:
@@ -692,11 +728,7 @@ async def diagnose(request: DiagnoseRequest):
                 await asyncio.sleep(1 + random.uniform(0, 0.5))
 
         raw_text = resp.json()['choices'][0]['message']['content'].strip()
-        match = re.search(r'(\{.*\})', raw_text, re.DOTALL)
-        if not match:
-             raise ValueError("No JSON object found in Diagnose")
-        text = match.group(1)
-        result = json.loads(text)
+        result = _extract_json(raw_text)
         print(f"      > [NVIDIA] Diagnose OK -> {result.get('verdict')}")
         _cache_set(cache_key, result)
         return result
@@ -760,11 +792,7 @@ async def reflect(request: ReflectRequest):
                 await asyncio.sleep(1 + random.uniform(0, 0.5))
 
         raw_text = resp.json()["choices"][0]["message"]["content"].strip()
-        match = re.search(r'(\{.*\})', raw_text, re.DOTALL)
-        if not match:
-             raise ValueError("No JSON object found in Reflect")
-        text = match.group(1)
-        result = json.loads(text)
+        result = _extract_json(raw_text)
         print(f"      > [NVIDIA] Reflect OK -> {result.get('verdict')}")
         _cache_set(cache_key, result)
         return result
@@ -854,11 +882,7 @@ async def analyze_drift(request: DriftSnapshotRequest):
                 await asyncio.sleep(2 + random.uniform(0, 1))
 
         raw_text = resp.json()["choices"][0]["message"]["content"].strip()
-        match = re.search(r'(\{.*\})', raw_text, re.DOTALL)
-        if not match:
-             raise ValueError("No JSON object found in Analyze-drift")
-        text = match.group(1)
-        result = json.loads(text)
+        result = _extract_json(raw_text)
         
         # Validate capabilities in the result
         result["required_capabilities"] = [
@@ -969,10 +993,7 @@ TASK: Return the surgical_patches JSON to fix the crash using the minimum permis
         )
         resp.raise_for_status()
         raw_text = resp.json()["choices"][0]["message"]["content"].strip()
-        match = re.search(r'(\{.*\})', raw_text, re.DOTALL)
-        if not match:
-             raise ValueError("No JSON object found in Analyze-ladder")
-        return json.loads(match.group(1))
+        return _extract_json(raw_text)
     except Exception as e:
         return {"error": str(e), "surgical_patches": {}, "rationale": "LLM fallback"}
 
@@ -1014,4 +1035,4 @@ async def ready():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False)

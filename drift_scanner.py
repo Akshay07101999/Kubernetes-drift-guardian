@@ -41,11 +41,11 @@ except Exception:
     risk_table = MockTable(RISK_TABLE)
 
 USE_CASES = [
-    {'id': 'UC-01', 'module': 'uc_checks.uc01_privileged_pod', 'desc': 'Privileged / Host Escape / Escalation (CIS 5.2.1-5)'},
-    {'id': 'UC-02', 'module': 'uc_checks.uc02_rbac_wildcard', 'desc': 'Excessive RBAC Permissions (CIS 5.1.3)'},
-    {'id': 'UC-03', 'module': 'uc_checks.uc03_network_policy', 'desc': 'Enforce Network Policies (CIS 5.3.2)'},
-    {'id': 'UC-05', 'module': 'uc_checks.uc05_root_container', 'desc': 'Container Security: Root/ROFS/Caps (CIS 5.2.5-7)'},
-    {'id': 'UC-08', 'module': 'uc_checks.uc08_resource_limits', 'desc': 'Define CPU and Memory Limits (CIS 5.6.1)'}
+    {'id': 'UC-01', 'module': 'uc_checks.uc01_privileged_pod', 'desc': 'CIS 5.2.1 - Container running with privileged mode'},
+    {'id': 'UC-02', 'module': 'uc_checks.uc02_rbac_wildcard', 'desc': 'CIS 5.1.1 - Excessive RBAC permissions'},
+    {'id': 'UC-03', 'module': 'uc_checks.uc03_network_policy', 'desc': 'CIS 5.3.2 - Enforce Network Policies'},
+    {'id': 'UC-05', 'module': 'uc_checks.uc05_root_container', 'desc': 'CIS 5.2.6 - Container running as root'},
+    {'id': 'UC-08', 'module': 'uc_checks.uc08_resource_limits', 'desc': 'No direct CIS mapping - Define CPU and memory limits'}
 ]
 
 def log_drift(namespace, uc_id, desc, resource_name):
@@ -297,9 +297,13 @@ def run_scan(verbose=False, pod_filter=None, ns_filter=None):
 
         active_groups = {k: g for k, g in remediation_groups.items() if g['ucs']}
         print(f"Detected drift in {len(active_groups)} resource(s).")
-        for (ns, _), group in active_groups.items():
-            uc_list = ", ".join(u['id'] for u in group['ucs'])
-            print(f"  - {ns}/{group['display_name']}: {uc_list}")
+        for (ns, res_name), group in active_groups.items():
+            print(f"\n{res_name}")
+            for u in group['ucs']:
+                formatted_desc = u['desc'].lower().replace(' - ', '- ')
+                if formatted_desc.startswith('cis '):
+                    formatted_desc = formatted_desc.replace('cis ', 'cis-', 1)
+                print(f"{u['id'].replace('-', '')}({formatted_desc})")
         print("\nRemediation summary")
 
         # Process each group
